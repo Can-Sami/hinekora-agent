@@ -38,4 +38,5 @@ def test_training_learns_the_tiny_session(session, tmp_path):
     result = train(Run(_extracted(session, tmp_path), tmp_path / "run", steps=150, batch=2, length=32,
                        stride=16, overfit=4, lr=3e-3, threads=2), Config(hidden=48, dropout=0.0))  # fmt: skip
     assert result["key_f1"] > 0.9 and result["yaw_err_deg"] < 0.5
+    assert result["key_changes"] >= 2 and result["key_change_acc"] > 0.6
     assert (tmp_path / "run" / "policy.pt").exists()

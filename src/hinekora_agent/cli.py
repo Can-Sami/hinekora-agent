@@ -21,6 +21,8 @@ def main() -> None:
     train.add_argument("--steps", type=int, default=2000)
     train.add_argument("--batch", type=int, default=16)
     train.add_argument("--hidden", type=int, default=256)
+    train.add_argument("--eval-every", type=int, default=0, metavar="STEPS")
+    train.add_argument("--lr", type=float, default=3e-4)
     train.add_argument("--overfit", type=int, default=0, metavar="WINDOWS")
     train.add_argument("--device", default="auto")
     train.add_argument("--threads", type=int, default=4)
@@ -41,5 +43,6 @@ def main() -> None:
         from .train import Run
         from .train import train as fit
 
-        fit(Run(args.features, args.out, steps=args.steps, batch=args.batch, overfit=args.overfit,
-                device=args.device, threads=args.threads), Config(hidden=args.hidden))  # fmt: skip
+        run = Run(args.features, args.out, steps=args.steps, batch=args.batch, overfit=args.overfit,
+                  eval_every=args.eval_every, lr=args.lr, device=args.device, threads=args.threads)  # fmt: skip
+        fit(run, Config(hidden=args.hidden))

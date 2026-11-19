@@ -47,10 +47,13 @@ class Policy(nn.Module):
         self.block = nn.Embedding(BLOCK_VOCAB, c.block_dim)
         self.item = nn.Embedding(ITEM_VOCAB, c.item_dim)
         self.goal_type = nn.Embedding(4, 8)
+        # the grid's height layers become channels: 2D convolutions over (forward, right) are several
+        # times faster than 3D ones here, and height is a short, fixed axis
+        layers = f.SHAPES["grid"][0][0]
         self.grid = nn.Sequential(
-            nn.Conv3d(c.block_dim, 32, 3, stride=2, padding=1), nn.GELU(),
-            nn.Conv3d(32, 64, 3, stride=2, padding=1), nn.GELU(),
-            nn.Conv3d(64, 64, 3, stride=2, padding=1), nn.GELU(),
+            nn.Conv2d(layers * c.block_dim, 96, 3, stride=2, padding=1), nn.GELU(),
+            nn.Conv2d(96, 96, 3, stride=2, padding=1), nn.GELU(),
+            nn.Conv2d(96, 64, 3, stride=2, padding=1), nn.GELU(),
             nn.Flatten(), nn.LazyLinear(128), nn.GELU(),
         )  # fmt: skip
         rays = f.SHAPES["ray_dist"][0][0]
@@ -72,7 +75,8 @@ class Policy(nn.Module):
     def encode(self, obs: dict[str, torch.Tensor]) -> torch.Tensor:
         """Observations [N, ...] -> [N, hidden]."""
         n = obs["self"].shape[0]
-        grid = self.grid(self.block(obs["grid"].long()).permute(0, 4, 1, 2, 3))
+        cells = self.block(obs["grid"].long())  # [N, up, forward, right, dim]
+        grid = self.grid(cells.permute(0, 1, 4, 2, 3).flatten(1, 2))
         ray = torch.cat([self.block(obs["ray_kind"].long()), obs["ray_dist"][..., None]], -1)
         own = torch.cat([obs["self"], self.item(obs["hotbar"].long()).reshape(n, -1)], -1)
         goal = torch.cat([obs["goal"], self.block(obs["goal_kind"].long()),
