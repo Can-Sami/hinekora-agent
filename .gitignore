@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+dist/
+# recordings, features and checkpoints live under ~/hinekora-data, never here
+/data/
+/runs/
+*.npz
+*.pt
+.DS_Store
