@@ -102,6 +102,9 @@ class Windows(torch.utils.data.Dataset):
         item["slot"] = arrays["act_slot"][ahead].astype(np.int64)
         item["yaw"] = arrays["act_yaw_bin"][ahead]
         item["pitch"] = arrays["act_pitch_bin"][ahead]
+        before = np.maximum(rows - 1, window.start)  # the input the state was left with
+        item["prev_keys"] = arrays["act_keys"][before].astype(np.float32)
+        item["prev_slot"] = arrays["act_slot"][before].astype(np.int64)
         item["mask"] = reachable & arrays["valid"][ahead]
         item["cam_mask"] = item["mask"] & arrays["cam_valid"][ahead]
         return {key: torch.from_numpy(_pad(value, pad)) for key, value in item.items()}
