@@ -1,4 +1,4 @@
-"""hka extract | train | serve"""
+"""hka extract | train | serve | sim"""
 
 import argparse
 from pathlib import Path
@@ -23,16 +23,31 @@ def main() -> None:
     train.add_argument("--hidden", type=int, default=256)
     train.add_argument("--eval-every", type=int, default=0, metavar="STEPS")
     train.add_argument("--lr", type=float, default=3e-4)
+    train.add_argument("--change-weight", type=float, default=4.0, help="weight of ticks where a key changes")
+    train.add_argument("--keep-all", action="store_true", help="also keep a checkpoint from every check")
+    train.add_argument("--blind", action="store_true", help="hide the player's own velocity, sprint and sneak")
     train.add_argument("--overfit", type=int, default=0, metavar="WINDOWS")
     train.add_argument("--device", default="auto")
     train.add_argument("--threads", type=int, default=4)
 
     serve = commands.add_parser("serve", help="play: answer the mod's Agent feature with the policy's inputs")
     serve.add_argument("--run", type=Path, required=True, help="a training output folder, or a policy.pt")
-    serve.add_argument("--kind", action="append", required=True, metavar="NAME",
-                       help="what to mine: tungsten, umber, glacite, gemstone or a block id; repeatable")  # fmt: skip
+    serve.add_argument("--kind", action="append", metavar="NAME",
+                       help="what to mine when the game does not say: tungsten (default), umber, glacite, "
+                            "gemstone or a block id; repeatable")  # fmt: skip
     serve.add_argument("--port", type=int, default=25599)
-    serve.add_argument("--temperature", type=float, default=0.7, help="camera sampling; 0 takes the likeliest turn")
+
+    sim = commands.add_parser("sim", help="let a checkpoint play the simulator from held-out moments of the recordings")
+    sim.add_argument("--run", type=Path, required=True)
+    sim.add_argument("--recordings", type=Path, default=DATA / "recordings")
+    sim.add_argument("--ticks", type=int, default=600)
+    sim.add_argument("--every", type=int, default=4, help="take every n-th possible start")
+    sim.add_argument("--camera", default="mean", choices=("sample", "mean", "mode", "ensemble"))
+    sim.add_argument("--temperature", type=float, default=0.7)
+    sim.add_argument("--keys", default="sticky", choices=("threshold", "sample", "sticky"))
+    sim.add_argument("--still", type=float, default=0.2)
+    sim.add_argument("--sharpen", type=float, default=1.5)
+    sim.add_argument("--out", type=Path, help="write every rollout as a JSON line here")
 
     args = parser.parse_args()
     if args.command == "extract":
@@ -45,16 +60,37 @@ def main() -> None:
             if not args.force and done.exists() and f'"version": {VERSION},' in done.read_text():
                 continue
             print(extract(session, out), flush=True)
+    elif args.command == "sim":
+        import json
+
+        from .live import Decode, load_policy
+        from .session import find_sessions
+        from .sim import find_starts, mean, rollouts
+
+        checkpoint = args.run / "policy.pt" if args.run.is_dir() else args.run
+        policy, vocab = load_policy(checkpoint)
+        decode = Decode(args.camera, temperature=args.temperature, keys=args.keys, sharpen=args.sharpen,
+                        still=args.still)
+        results = []
+        for session in find_sessions(args.recordings):
+            for result in rollouts(policy, vocab, find_starts(session, args.ticks, args.every), args.ticks, decode):
+                results.append(result)
+                print(json.dumps(result), flush=True)
+        print("mean " + json.dumps(mean(results)), flush=True)
+        if args.out:
+            args.out.write_text("".join(json.dumps(result) + "\n" for result in results))
     elif args.command == "serve":
+        from .live import Decode
         from .live import serve as play
 
         checkpoint = args.run / "policy.pt" if args.run.is_dir() else args.run
-        play(checkpoint, args.kind, args.port, args.temperature)
+        play(checkpoint, args.kind or ["tungsten"], args.port, Decode())
     else:
         from .model import Config
         from .train import Run
         from .train import train as fit
 
         run = Run(args.features, args.out, steps=args.steps, batch=args.batch, overfit=args.overfit,
-                  eval_every=args.eval_every, lr=args.lr, device=args.device, threads=args.threads)  # fmt: skip
+                  eval_every=args.eval_every, lr=args.lr, change_weight=args.change_weight, blind=args.blind,
+                  keep_all=args.keep_all, device=args.device, threads=args.threads)  # fmt: skip
         fit(run, Config(hidden=args.hidden))

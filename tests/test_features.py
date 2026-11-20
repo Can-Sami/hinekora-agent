@@ -2,9 +2,9 @@ import json
 
 import numpy as np
 
-from hinekora_agent import features, geometry
+from hinekora_agent import features, geometry, labels
 from hinekora_agent.actions import PITCH_MAX, YAW_MAX, from_bin, to_bin
-from hinekora_agent.labels import find_breaks
+from hinekora_agent.labels import find_breaks, find_goals
 from hinekora_agent.session import read_ticks
 
 from .conftest import ORE
@@ -39,11 +39,12 @@ def test_extract_pairs_each_state_with_the_next_input(session, tmp_path):
     attack = data["act_keys"][:, 7]
     assert not attack[:4].any() and attack[4:30].all() and not attack[30:].any()
 
-    # until the block breaks the goal is that block, in view from the first tick
-    assert (data["goal_type"][:30] == features.GOAL_BREAK).all() and (data["goal_type"][30:] == 0).all()
-    assert names["blocks"][data["goal_kind"][0]] == "minecraft:infested_cobblestone"
+    # within reach from the first tick, so it is a BREAK until the block goes; after that the player stays put
+    assert (data["goal_type"][:30] == labels.BREAK).all() and (data["goal_type"][30:] == labels.GO).all()
+    assert names["blocks"][data["goal_kind"][0]] == "minecraft:infested_cobblestone" and data["goal_kind"][40] == 0
     goal = data["goal"][0]
     assert goal[1] == 1.0 and np.allclose(goal[2:5] * 16, [0.0, 65.5 - 66.62, 3.0], atol=1e-4)
+    assert np.allclose(data["goal"][40, 2:6], 0.0)  # going nowhere: the goal is where the player stands
     assert data["boi_mask"][0].sum() == 1 and data["boi"][0, 0, 4] == 1.0  # one ore, exposed
     assert np.allclose(data["boi"][0, 0, :3] * 8, [0.0, 65.5 - 66.62, 3.0], atol=1e-4)  # where the goal is
     assert data["look"][10, 3] == 1.0  # looking at the goal block while digging
@@ -57,3 +58,25 @@ def test_extract_pairs_each_state_with_the_next_input(session, tmp_path):
     assert data["ray_dist"][0, 3 * 11 + 5] == 1.0
     assert abs(data["ray_dist"][0, 5 * 11 + 5] * features.RADIUS - 2.75) < 0.01
     assert names["blocks"][data["ray_kind"][0, 5 * 11 + 5]] == "minecraft:infested_cobblestone"
+
+
+def _walk(count: int, speed: float) -> list[dict]:
+    return [{"p": [0.5, 65.0, 0.5 + speed * t], "ev": []} for t in range(count)]
+
+
+def test_a_walk_aims_a_few_blocks_ahead_and_ends_where_the_player_stops_or_starts_mining():
+    ticks = _walk(100, 0.2) + [{"p": [0.5, 65.0, 20.3], "ev": []}] * 50
+    goals = find_goals(ticks, [])
+    assert goals[0].command == labels.GO and abs(goals[0].point[2] - 6.5) < 1e-6  # the first tick 6 blocks on
+    assert goals[90].point[2] == 20.3 and goals[149].point[2] == 20.3  # nearer than that: where the walk ends
+
+    mined = labels.Break(120, (0, 66, 22), "minecraft:stone")
+    goals = find_goals(ticks, [mined])
+    assert [g.command for g in goals[84:87]] == [labels.GO, labels.GO, labels.BREAK]  # within reach from tick 86
+    assert goals[119].block == (0, 66, 22) and goals[120].command == labels.GO
+    assert abs(goals[70].point[2] - 17.7) < 1e-6  # the carrot stops where the player came within reach
+
+    gap = _walk(60, 0.2)
+    gap[30]["ev"] = [{"k": "world"}]
+    assert find_goals(gap, [])[25].point[2] == gap[29]["p"][2]  # never into the next world
+    assert find_goals([{"ev": []}, *_walk(3, 0.2)], [])[0] is None  # no player, no goal

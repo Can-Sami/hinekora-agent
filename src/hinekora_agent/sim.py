@@ -1,0 +1,253 @@
+"""A stand-in for the game, to watch a policy play without one.
+
+It starts from a moment in a recorded session: the world as it was, the player where they stood.
+From there the policy's inputs move a player with vanilla walking physics, turn the view, and
+break a wanted block after it has been hit for long enough. Each tick comes out as a recorder
+line, so the policy sees it through the same code as in the game.
+
+It is not the game. Every block is a whole cube, nobody else is there, items do nothing and
+nothing fights back. It answers "does the policy get to the block and mine it", not "is it safe".
+"""
+
+import copy
+import itertools
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from . import geometry as geo
+from .dataset import MINUTE, VAL_EVERY
+from .features import Extractor
+from .labels import find_breaks, slim
+from .live import ALIASES, WARM_UP, Decode, Live
+from .model import Policy
+from .session import load_meta, read_ticks
+from .world import World
+
+HALF, HEIGHT = 0.3, 1.8
+GRAVITY, DRAG = 0.08, 0.98
+SLIP = 0.6 * 0.91  # what is left of the speed after a tick on the ground
+REACH = 4.5
+GONE = "minecraft:bedrock"  # what Hypixel leaves where an ore was
+LEAD = 20  # real ticks the policy watches before it takes over
+
+
+@dataclass
+class Player:
+    pos: np.ndarray
+    yaw: float
+    pitch: float
+    vel: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    on_ground: bool = True
+    slot: int = 0
+
+
+class Sim:
+    def __init__(self, world: World, player: Player, breakable: tuple[str, ...], speed: float = 0.1,
+                 break_ticks: int = 15) -> None:  # fmt: skip
+        self.world, self.player, self.breakable = world, player, set(breakable)
+        self.speed, self.break_ticks = speed, break_ticks
+        self.digging: tuple[int, int, int] | None = None
+        self.hits = 0
+        self.broken = 0
+        self.time = 0
+
+    def _solid(self, low: np.ndarray, high: np.ndarray) -> bool:
+        air = self.world.open()
+        spans = (range(int(np.floor(a)), int(np.floor(b)) + 1) for a, b in zip(low, high, strict=True))
+        return any(not air[self.world.block(*cell)] for cell in itertools.product(*spans))
+
+    def _blocked(self, pos: np.ndarray) -> bool:
+        return self._solid(pos - (HALF, 0.0, HALF), pos + (HALF, HEIGHT, HALF) - 1e-9)
+
+    def _move(self) -> bool:
+        """One tick of motion, an axis at a time; True if a wall stopped it."""
+        player, hit_wall = self.player, False
+        for axis in (1, 0, 2):
+            step = np.zeros(3)
+            step[axis] = player.vel[axis]
+            if not self._blocked(player.pos + step):
+                player.pos = player.pos + step
+                if axis == 1:
+                    player.on_ground = False
+                continue
+            if axis == 1:
+                player.on_ground = player.vel[1] < 0
+                if player.on_ground:
+                    player.pos[1] = np.floor(player.pos[1] + step[1]) + 1.0
+            else:
+                hit_wall = True  # stop flush against it, not a step short
+                edge = player.pos[axis] + step[axis] + np.sign(step[axis]) * HALF
+                player.pos[axis] = np.floor(edge) + (1 if step[axis] < 0 else 0) - np.sign(step[axis]) * (HALF + 1e-7)
+            player.vel[axis] = 0.0
+        return hit_wall
+
+    def _look(self) -> dict | None:
+        player = self.player
+        eye = player.pos + (0.0, geo.EYE, 0.0)
+        heading = geo.direction(np.array(player.yaw), np.array(player.pitch))
+        for distance in np.arange(0.05, REACH, 0.05):
+            cell = tuple(int(v) for v in np.floor(eye + heading * distance))
+            block = self.world.block(*cell)
+            if not self.world.open()[block]:
+                return {"b": list(cell), "id": self.world.names[block], "f": "north", "d": round(float(distance), 2)}
+        return None
+
+    def tick(self, action: dict) -> dict:
+        """Plays one tick with the given keys, turn and slot; returns the recorder line for it."""
+        player, keys = self.player, set(action.get("keys", ()))
+        # the first tick clears what the recording left behind: nobody else is here, no screen is open
+        events = [] if self.time else [{"k": "ents", "v": []}, {"k": "screen", "v": None}]
+        player.yaw += action.get("yaw", 0.0)
+        player.pitch = float(np.clip(player.pitch + action.get("pitch", 0.0), -90.0, 90.0))
+        player.slot = action.get("slot", player.slot)
+        sneak = "sneak" in keys
+        forward = ("fwd" in keys) - ("back" in keys)
+        strafe = ("left" in keys) - ("right" in keys)
+        push = np.array([strafe, forward], dtype=np.float64) * 0.98 * (0.3 if sneak else 1.0)
+        if push @ push > 1.0:
+            push /= np.linalg.norm(push)
+        sprint = "sprint" in keys and forward > 0 and not sneak
+        grounded = player.on_ground
+        a = np.radians(player.yaw)
+        if "jump" in keys and grounded:
+            player.vel[1] = 0.42
+            if sprint:
+                player.vel[[0, 2]] += (-np.sin(a) * 0.2, np.cos(a) * 0.2)
+        power = self.speed * (1.3 if sprint else 1.0) if grounded else (0.026 if sprint else 0.02)
+        player.vel[0] += (push[0] * np.cos(a) - push[1] * np.sin(a)) * power
+        player.vel[2] += (push[1] * np.cos(a) + push[0] * np.sin(a)) * power
+        hit_wall = self._move()
+        player.vel[1] = (player.vel[1] - GRAVITY) * DRAG
+        player.vel[[0, 2]] *= SLIP if grounded else 0.91
+
+        look = self._look()
+        line = {"t": self.time, "p": [round(float(v), 3) for v in player.pos],
+                "v": [round(float(v), 4) for v in player.vel], "r": [round(player.yaw, 3), round(player.pitch, 3)],
+                "og": player.on_ground, "slot": player.slot, "km": sorted(keys), "ev": events}  # fmt: skip
+        line |= {name: True for name, on in (("spr", sprint), ("snk", sneak), ("hc", hit_wall)) if on}
+        if look:
+            line["look"] = look
+        target = tuple(look["b"]) if look and "attack" in keys and look["id"] in self.breakable else None
+        if target != self.digging:
+            if self.digging is not None:
+                events.append({"k": "brk", "e": 0, "b": list(self.digging), "s": 10})
+            self.digging, self.hits = target, 0
+        if target is not None:
+            self.hits += 1
+            line["dig"] = {"b": list(target), "p": 0.0}
+            if self.hits >= self.break_ticks:
+                self.world.set_block(*target, GONE)
+                events.append({"k": "blk", "b": list(target), "id": GONE})
+                events.append({"k": "brk", "e": 0, "b": list(target), "s": 10})
+                self.digging, self.hits, self.broken = None, 0, self.broken + 1
+            else:
+                events.append({"k": "brk", "e": 0, "b": list(target), "s": self.hits * 10 // self.break_ticks})
+        self.time += 1
+        return line
+
+
+@dataclass(frozen=True)
+class Start:
+    """A moment to take over from: just before the player went on to mine a block of one of `kinds`."""
+
+    session: Path
+    tick: int
+    kinds: tuple[str, ...]
+    human_broken: int  # what the player mined in the ticks that follow
+
+
+def family(kind: str) -> tuple[str, ...]:
+    """The blocks that count as the same thing to mine: a gemstone is any of its colours and shapes."""
+    return next((names for names in ALIASES.values() if kind in names), (kind,))
+
+
+def find_starts(session: Path, ticks: int, every: int = 4) -> list[Start]:
+    """Take-over moments in the minutes training never saw, at most one per `ticks`."""
+    breaks = find_breaks(slim(read_ticks(session)))
+    at = np.array([found.tick for found in breaks])
+    out: list[Start] = []
+    for found in breaks:
+        tick = found.tick - 100
+        held_out = (tick // MINUTE) % VAL_EVERY == VAL_EVERY - 1
+        if held_out and tick > 600 and (not out or tick - out[-1].tick > ticks):
+            out.append(Start(session, tick, family(found.kind), int(((at > tick) & (at <= tick + ticks)).sum())))
+    return out[::every]
+
+
+def rollouts(policy: Policy, vocab: dict, starts: list[Start], ticks: int, decode: Decode | None = None,
+             seed: int = 0, speed: float = 0.36, break_ticks: int = 15, watch=None):  # fmt: skip
+    """For each start (all of one session): the policy plays the sim for `ticks`. Yields what happened.
+
+    `watch(start, line, action, live)` is called after every simulated tick."""
+    if not starts:
+        return
+    session = starts[0].session
+    base = Extractor(float(load_meta(session).get("sampling", {}).get("entityRadius", 24.0)))
+    waiting = sorted(starts, key=lambda start: start.tick)
+    running: list[tuple[Start, Live]] = []
+    for index, tick in enumerate(read_ticks(session)):
+        base.apply(tick)
+        for _, live in running:
+            live.step(tick)  # the last real ticks before the take-over, so its memory is not empty
+        if waiting and index == waiting[0].tick - LEAD:
+            start = waiting.pop(0)
+            live = Live(policy, vocab, start.kinds, base.entity_range, decode or Decode(), seed)
+            live.extractor = copy.deepcopy(base)
+            running.append((start, live))
+        if running and index == running[0][0].tick and "p" in tick:
+            start, live = running.pop(0)
+            yield _play(live, tick, start, ticks, speed, break_ticks, watch)
+        elif running and index == running[0][0].tick:
+            running.pop(0)
+        if not waiting and not running:
+            return
+
+
+def _play(live: Live, tick: dict, start: Start, ticks: int, speed: float, break_ticks: int, watch) -> dict:
+    live.ticks = max(live.ticks, WARM_UP)
+    world = live.extractor.world  # shared: the sim changes it and tells the policy through "blk" events too
+    player = Player(np.array(tick["p"], dtype=np.float64), *tick["r"], slot=tick.get("slot", 0))
+    sim = Sim(world, player, start.kinds, speed, break_ticks)
+    action = {"keys": [], "yaw": 0.0, "pitch": 0.0}
+    trace = {"pos": [], "yaw": [], "pitch": [], "command": [], "keys": [], "on_goal": [], "wall": []}
+    for _ in range(ticks):
+        line = sim.tick(action)
+        action = live.step(line)
+        if watch:
+            watch(start, line, action, live)
+        goal = action.get("goal")
+        block = live.sequencer.block
+        trace["pos"].append(line["p"])
+        trace["yaw"].append(action["yaw"])
+        trace["pitch"].append(action["pitch"])
+        trace["command"].append(goal[0] if goal else 0)
+        trace["keys"].append(action["keys"])
+        trace["on_goal"].append(bool(block and line.get("look", {}).get("b") == list(block)))
+        trace["wall"].append("hc" in line)
+    return summarise(trace) | {"broken": sim.broken, "human_broken": start.human_broken,
+                               "session": start.session.name, "start": start.tick}  # fmt: skip
+
+
+def summarise(trace: dict) -> dict:
+    pos, yaw, command = np.array(trace["pos"]), np.array(trace["yaw"]), np.array(trace["command"])
+    steps = np.linalg.norm(np.diff(pos[:, [0, 2]], axis=0), axis=1)
+    pressed = {key: sum(key in keys for keys in trace["keys"]) for key in ("fwd", "jump", "attack", "sneak", "sprint")}
+    return {
+        "ticks": len(command), "go": int((command == 1).sum()), "break": int((command == 2).sum()),
+        "idle": int((command == 0).sum()), "walked": round(float(steps.sum()), 1),
+        "wall": int(np.sum(trace["wall"])), "on_goal": int(np.sum(trace["on_goal"])),
+        "turn": round(float(np.abs(yaw).mean()), 2),  # degrees a tick
+        "jitter": round(float(np.abs(np.diff(yaw)).mean()), 2),  # how much the turn changes tick to tick
+        "flips": round(float((np.sign(yaw[1:]) * np.sign(yaw[:-1]) < 0).mean()), 3),  # share of ticks reversing
+        **pressed,
+    }  # fmt: skip
+
+
+def mean(results: list[dict]) -> dict:
+    """The average of every number over the rollouts, and how many there were."""
+    keys = [key for key, value in (results[0] if results else {}).items() if isinstance(value, int | float)]
+    return {"rollouts": len(results)} | {
+        key: round(float(np.mean([r[key] for r in results])), 2) for key in keys if key != "start"
+    }

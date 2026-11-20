@@ -1,0 +1,84 @@
+"""Where a walker can stand around the player, and the shortest way between two such places.
+
+Blocks are whole cubes here: anything that is not air is solid. Moves are one block north, south,
+east or west, staying level, stepping up one (a jump) or dropping up to three.
+"""
+
+import numpy as np
+
+DROP = 3
+MOVES = ((0, 1), (0, -1), (1, 0), (-1, 0))  # (dz, dx)
+
+
+class Ground:
+    """A cube of the world [y][z][x] as a walker sees it. Cells are (y, z, x) of the block the feet are in."""
+
+    def __init__(self, cube: np.ndarray, air: np.ndarray) -> None:
+        self.open = air[cube]
+        stand = np.zeros_like(self.open)
+        stand[1:-1] = ~self.open[:-2] & self.open[1:-1] & self.open[2:]
+        stand[:, [0, -1]] = stand[:, :, [0, -1]] = False  # nothing on the rim: its neighbours are unknown
+        stand[[0, -1]] = False
+        self.stand = stand
+        side = len(cube)
+        above = np.zeros((DROP + 2, side, side, side), dtype=bool)  # above[k]: the k cells over the head are air
+        above[0] = True
+        for k in range(1, DROP + 2):
+            above[k, : side - k - 1] = above[k - 1, : side - k - 1] & self.open[k + 1 :]
+        self.above = above
+
+    def _step(self, frontier: np.ndarray) -> np.ndarray:
+        """Every cell one move away from a cell in `frontier`."""
+        out = np.zeros_like(frontier)
+        jump = frontier & self.above[1]
+        for dz, dx in MOVES:
+            out |= np.roll(frontier, (dz, dx), (1, 2))
+            out[1:] |= np.roll(jump, (dz, dx), (1, 2))[:-1]
+            for k in range(1, DROP + 1):  # a drop of k: the column it falls through is open
+                out[:-k] |= np.roll(frontier, (dz, dx), (1, 2))[k:] & self.above[k][:-k]
+        return out & self.stand
+
+    def path(self, start: tuple[int, int, int], goals: np.ndarray, limit: int = 96) -> list[tuple[int, int, int]]:
+        """Cells from `start` to the nearest True cell of `goals`, both ends included; empty if there is no way."""
+        if not self.stand[start] or not (goals & self.stand).any():
+            return []
+        steps = np.full(self.stand.shape, -1, dtype=np.int32)
+        steps[start] = 0
+        frontier = np.zeros_like(self.stand)
+        frontier[start] = True
+        count = 0
+        while not (frontier & goals).any():
+            count += 1
+            frontier = self._step(frontier) & (steps < 0)
+            if count > limit or not frontier.any():
+                return []
+            steps[frontier] = count
+        cell = tuple(int(v) for v in np.argwhere(frontier & goals)[0])
+        way = [cell]
+        while count:
+            count -= 1
+            cell = self._before(cell, steps, count)
+            way.append(cell)
+        return way[::-1]
+
+    def _before(self, cell: tuple[int, int, int], steps: np.ndarray, count: int) -> tuple[int, int, int]:
+        """A cell `count` steps from the start that `cell` is one move from."""
+        y, z, x = cell
+        for dz, dx in MOVES:
+            for dy in range(-1, DROP + 1):  # the earlier cell is dy above this one
+                before = (y + dy, z - dz, x - dx)
+                if steps[before] != count:
+                    continue
+                if dy == 0 or (dy == -1 and self.above[1][before]) or (dy > 0 and self.above[dy][cell]):
+                    return before
+        raise AssertionError("a reached cell has no cell before it")
+
+
+def carrot(way: list[np.ndarray], pos: np.ndarray, progress: int, ahead: float) -> tuple[int, np.ndarray]:
+    """How far along `way` the walker is, and the first point further on that is `ahead` blocks from them."""
+    reach = min(progress + 12, len(way))
+    progress += int(np.argmin([np.linalg.norm(point - pos) for point in way[progress:reach]]))
+    for point in way[progress:]:
+        if np.linalg.norm(point - pos) >= ahead:
+            return progress, point
+    return progress, way[-1]

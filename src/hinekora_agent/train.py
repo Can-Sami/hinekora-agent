@@ -10,8 +10,9 @@ import torch
 from torch.nn import functional as fn
 
 from .actions import PITCH_MAX, YAW_MAX, bin_centres, from_bin
-from .dataset import Windows, build_vocab, load_session, windows
+from .dataset import MOTION, Windows, build_vocab, load_session, windows
 from .features import OBSERVATION
+from .labels import BREAK, GO
 from .model import Config, Policy
 
 WEIGHTS = {"keys": 1.0, "slot": 0.5, "yaw": 1.0, "pitch": 1.0}
@@ -26,7 +27,9 @@ class Run:
     length: int = 128
     stride: int = 64
     lr: float = 3e-4
-    goal_dropout: float = 0.3  # share of sequences trained with the goal's position hidden
+    change_weight: float = 4.0  # how much more a key going down or up counts than a key staying as it was
+    keep_all: bool = False  # also write step-N.pt at every check, to choose between them by playing the sim
+    blind: bool = False  # hide the player's own motion, so "keep doing what I was doing" cannot be read off it
     eval_every: int = 0  # steps between held-out checks; the best one is the checkpoint kept
     overfit: int = 0  # train and test on this many windows: proves the wiring, nothing else
     device: str = "auto"
@@ -42,21 +45,19 @@ def pick_device(name: str) -> torch.device:
     return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
 
 
-def losses(logits: dict[str, torch.Tensor], batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+def losses(logits: dict[str, torch.Tensor], batch: dict[str, torch.Tensor],
+           change_weight: float = 1.0) -> dict[str, torch.Tensor]:  # fmt: skip
     mask, cam = batch["mask"], batch["cam_mask"]
-    keys = fn.binary_cross_entropy_with_logits(logits["keys"], batch["keys"], reduction="none").mean(-1)
+    keys = fn.binary_cross_entropy_with_logits(logits["keys"], batch["keys"], reduction="none")
+    # a held key is right most ticks just by staying held; the ticks that take skill are the changes
+    before = torch.cat([batch["prev_keys"][:, :, None], batch["keys"][:, :, :-1]], 2)
+    weight = (1.0 + (change_weight - 1.0) * (batch["keys"] != before))[mask]
     return {
-        "keys": keys[mask].mean(),
+        "keys": (keys[mask] * weight).sum() / weight.sum(),
         "slot": fn.cross_entropy(logits["slot"][mask], batch["slot"][mask]),
         "yaw": fn.cross_entropy(logits["yaw"][cam], batch["yaw"][cam]),
         "pitch": fn.cross_entropy(logits["pitch"][cam], batch["pitch"][cam]),
     }
-
-
-def hide_goal_position(batch: dict[str, torch.Tensor], share: float, rng: torch.Generator) -> None:
-    """For some sequences only the goal's kind is left, so the policy also learns to find one."""
-    hidden = torch.rand(batch["goal"].shape[0], generator=rng) < share
-    batch["goal"][hidden, :, 1:] = 0.0
 
 
 TURN = 2.0  # degrees a tick; above this the player is turning, not holding aim
@@ -85,6 +86,7 @@ def evaluate(policy: Policy, data: Windows, device: torch.device, batch: int = 1
             "keys_before": (raw["prev_keys"] > 0.5).numpy()[mask],
             "slot": first["slot"].argmax(-1).numpy()[mask], "slot_true": raw["slot"][:, :, 0].numpy()[mask],
             "slot_before": raw["prev_slot"].numpy()[mask],
+            "command": raw["goal_type"].numpy()[mask], "command_cam": raw["goal_type"].numpy()[cam],
         }  # fmt: skip
         for name, limit in (("yaw", YAW_MAX), ("pitch", PITCH_MAX)):
             centres = torch.from_numpy(bin_centres(limit)).float()
@@ -102,7 +104,16 @@ def evaluate(policy: Policy, data: Windows, device: torch.device, batch: int = 1
     turning = np.abs(c["yaw_true"]) > TURN
     tilting = np.abs(c["pitch_true"]) > TURN
     share = lambda ok, where: float(ok[where].mean()) if where.any() else 0.0  # noqa: E731
-    return {
+    by_command = {}
+    for name, code in (("go", GO), ("break", BREAK)):  # the same numbers per command: one can hide the other
+        ticks, cam_ticks = c["command"] == code, c["command_cam"] == code
+        by_command |= {
+            f"{name}_key_change_acc": share(c["keys"] == c["keys_true"], key_changed & ticks[:, None]),
+            f"{name}_turn_direction_acc": share(np.sign(c["yaw"]) == np.sign(c["yaw_true"]), turning & cam_ticks),
+            f"{name}_tilt_direction_acc": share(np.sign(c["pitch"]) == np.sign(c["pitch_true"]), tilting & cam_ticks),
+            f"{name}_ticks": float(ticks.sum()),
+        }
+    return by_command | {
         "loss": loss / max(batches, 1),
         "key_f1": float(f1[pressed].mean()) if pressed.any() else 0.0,
         "key_change_acc": share(c["keys"] == c["keys_true"], key_changed),
@@ -129,6 +140,10 @@ def train(run: Run, config: Config = Config()) -> dict[str, float]:  # noqa: B00
         raise SystemExit(f"no extracted sessions under {run.features}; run `hka extract` first")
     vocab = build_vocab(folders)
     sessions = [load_session(folder, vocab) for folder in folders]
+    if run.blind:
+        vocab["blind"] = True  # travels with the checkpoint: playing has to hide the same things
+        for arrays in sessions:
+            arrays["self"][:, MOTION] = 0.0
     every = windows(sessions, run.length, run.stride)
     held_out = [w for w in every if w.validation]
     learn = [w for w in every if not w.validation]
@@ -150,18 +165,20 @@ def train(run: Run, config: Config = Config()) -> dict[str, float]:  # noqa: B00
     def check(step: int, best: float) -> tuple[dict[str, float], float]:
         result = evaluate(policy, val_set, device, run.batch)
         print(f"step {step:5d}  held out: " + "  ".join(f"{k} {v:.3f}" for k, v in result.items()), flush=True)
+        saved = {"model": policy.state_dict(), "config": config.to_dict(), "vocab": vocab,
+                 "metrics": result, "steps": step}  # fmt: skip
+        if run.keep_all:
+            torch.save(saved, run.out / f"step-{step}.pt")
         if result["loss"] < best:  # weights are only kept from the step that did best on unseen minutes
-            torch.save({"model": policy.state_dict(), "config": config.to_dict(), "vocab": vocab,
-                        "metrics": result, "steps": step}, run.out / "policy.pt")  # fmt: skip
+            torch.save(saved, run.out / "policy.pt")
             (run.out / "metrics.json").write_text(json.dumps(result | {"step": step}, indent=2))
         return result, min(best, result["loss"])
 
     step, started, result, best = 0, time.time(), {}, float("inf")
     while step < run.steps:
         for raw in loader:
-            hide_goal_position(raw, 0.0 if run.overfit else run.goal_dropout, rng)
             item = {k: v.to(device) for k, v in raw.items()}
-            parts = losses(policy(item)[0], item)
+            parts = losses(policy(item)[0], item, run.change_weight)
             loss = sum(WEIGHTS[k] * v for k, v in parts.items())
             optimiser.zero_grad(set_to_none=True)
             loss.backward()

@@ -16,6 +16,8 @@ ITEM_VOCAB = 64  # 0 empty, 1 any item outside the vocabulary
 BLOCK_KEYS = ("grid", "ray_kind", "goal_kind", "look_kind")
 MINUTE = 1200  # ticks; whole minutes go to training or to validation, never split
 VAL_EVERY = 7
+# in "self": velocity and the sprinting and sneaking flags, which give away what was pressed a tick ago
+MOTION = [0, 1, 2, 7, 8]
 
 
 def build_vocab(feature_dirs: list[Path]) -> dict[str, list[str]]:

@@ -1,0 +1,52 @@
+import numpy as np
+
+from hinekora_agent.plan import Ground, carrot
+
+AIR = np.array([True, False])  # block 0 is air, 1 is stone
+
+
+def _room() -> np.ndarray:
+    cube = np.zeros((9, 9, 9), dtype=np.uint16)
+    cube[2] = 1  # a floor at y=2, so feet are at y=3
+    return cube
+
+
+def test_a_path_goes_round_a_wall_and_over_a_step():
+    cube = _room()
+    cube[3:6, 1:7, 4] = 1  # a wall across the room with a gap at z=7
+    goals = np.zeros(cube.shape, dtype=bool)
+    goals[3, 2, 6] = True
+    way = Ground(cube, AIR).path((3, 2, 2), goals)
+    assert way[0] == (3, 2, 2) and way[-1] == (3, 2, 6) and (3, 7, 4) in way
+    assert all(abs(a[1] - b[1]) + abs(a[2] - b[2]) == 1 for a, b in zip(way, way[1:], strict=False))
+
+    cube = _room()
+    cube[3, :, 4:] = 1  # the far half is one block higher
+    goals = np.zeros(cube.shape, dtype=bool)
+    goals[4, 2, 6] = True
+    way = Ground(cube, AIR).path((3, 2, 2), goals)
+    assert way[-1] == (4, 2, 6) and (4, 2, 4) in way  # stepped up
+    assert Ground(cube, AIR).path((4, 2, 6), goals & False) == []
+
+
+def test_no_path_through_a_closed_wall_or_up_two_blocks():
+    cube = _room()
+    cube[3:8, :, 4] = 1
+    goals = np.zeros(cube.shape, dtype=bool)
+    goals[3, 2, 6] = True
+    assert Ground(cube, AIR).path((3, 2, 2), goals) == []
+    cube = _room()
+    cube[3:5, :, 4:] = 1  # two blocks up: too high to jump, fine to drop from
+    goals = np.zeros(cube.shape, dtype=bool)
+    goals[5, 2, 6] = True
+    assert Ground(cube, AIR).path((3, 2, 2), goals) == []
+    down = np.zeros(cube.shape, dtype=bool)
+    down[3, 2, 2] = True
+    assert Ground(cube, AIR).path((5, 2, 6), down)[-1] == (3, 2, 2)
+
+
+def test_the_carrot_stays_a_fixed_distance_ahead_and_stops_at_the_end():
+    way = [np.array([0.5, 3.0, z + 0.5]) for z in range(20)]
+    progress, point = carrot(way, np.array([0.5, 3.0, 4.4]), 0, 6.0)
+    assert progress == 4 and point[2] == 10.5
+    assert carrot(way, np.array([0.5, 3.0, 17.0]), progress + 8, 6.0)[1][2] == 19.5
