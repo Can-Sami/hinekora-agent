@@ -1,6 +1,6 @@
 import numpy as np
 
-from hinekora_agent.sim import Player, Sim
+from hinekora_agent.sim import Player, Sim, Start, family, mean, rollouts
 from hinekora_agent.world import World
 
 from .conftest import ORE, _chunk
@@ -42,3 +42,16 @@ def test_holding_attack_on_a_wanted_block_breaks_it():
     assert {"k": "blk", "b": list(ORE), "id": "minecraft:bedrock"} in lines[-1]["ev"] and sim.broken == 1
     floor = _sim(pitch=80.0)
     assert all("dig" not in floor.tick({"keys": ["attack"]}) for _ in range(10))  # stone is not wanted
+
+
+def test_a_policy_plays_the_sim_from_a_recorded_moment(session, tmp_path):
+    from hinekora_agent.live import load_policy
+
+    from .test_live import _checkpoint
+
+    policy, vocab = load_policy(_checkpoint(session, tmp_path))
+    assert "minecraft:blue_stained_glass_pane" in family("minecraft:red_stained_glass") and family("x") == ("x",)
+    start = Start(session, 25, family("minecraft:infested_cobblestone"), 1)
+    (result,) = list(rollouts(policy, vocab, [start], 40, speed=0.1))
+    assert result["ticks"] == 40 and result["human_broken"] == 1 and result["break"] + result["go"] > 0
+    assert mean([result, result])["rollouts"] == 2

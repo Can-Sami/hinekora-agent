@@ -19,7 +19,7 @@ from .labels import BREAK, Goal, find_breaks, find_goals, slim
 from .session import load_meta, read_ticks
 from .world import World
 
-VERSION = 3  # 3: a GO or BREAK command every tick instead of only the next mined block
+VERSION = 4  # 3: a GO or BREAK command every tick; 4: GO looks two seconds ahead, not ten
 RADIUS = 16  # the cube everything below is read from
 GRID_Y = (-4, 7)  # rows from the feet block: 4 below to 6 above
 GRID_HALF = 7

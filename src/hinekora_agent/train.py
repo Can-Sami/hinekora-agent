@@ -27,6 +27,7 @@ class Run:
     length: int = 128
     stride: int = 64
     lr: float = 3e-4
+    change_weight: float = 1.0  # how much more a key going down or up counts than a key staying as it was
     eval_every: int = 0  # steps between held-out checks; the best one is the checkpoint kept
     overfit: int = 0  # train and test on this many windows: proves the wiring, nothing else
     device: str = "auto"
@@ -42,11 +43,15 @@ def pick_device(name: str) -> torch.device:
     return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
 
 
-def losses(logits: dict[str, torch.Tensor], batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+def losses(logits: dict[str, torch.Tensor], batch: dict[str, torch.Tensor],
+           change_weight: float = 1.0) -> dict[str, torch.Tensor]:  # fmt: skip
     mask, cam = batch["mask"], batch["cam_mask"]
-    keys = fn.binary_cross_entropy_with_logits(logits["keys"], batch["keys"], reduction="none").mean(-1)
+    keys = fn.binary_cross_entropy_with_logits(logits["keys"], batch["keys"], reduction="none")
+    # a held key is right most ticks just by staying held; the ticks that take skill are the changes
+    before = torch.cat([batch["prev_keys"][:, :, None], batch["keys"][:, :, :-1]], 2)
+    weight = (1.0 + (change_weight - 1.0) * (batch["keys"] != before))[mask]
     return {
-        "keys": keys[mask].mean(),
+        "keys": (keys[mask] * weight).sum() / weight.sum(),
         "slot": fn.cross_entropy(logits["slot"][mask], batch["slot"][mask]),
         "yaw": fn.cross_entropy(logits["yaw"][cam], batch["yaw"][cam]),
         "pitch": fn.cross_entropy(logits["pitch"][cam], batch["pitch"][cam]),
@@ -164,7 +169,7 @@ def train(run: Run, config: Config = Config()) -> dict[str, float]:  # noqa: B00
     while step < run.steps:
         for raw in loader:
             item = {k: v.to(device) for k, v in raw.items()}
-            parts = losses(policy(item)[0], item)
+            parts = losses(policy(item)[0], item, run.change_weight)
             loss = sum(WEIGHTS[k] * v for k, v in parts.items())
             optimiser.zero_grad(set_to_none=True)
             loss.backward()

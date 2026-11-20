@@ -39,8 +39,9 @@ def test_sequencer_breaks_what_is_in_reach_and_walks_round_a_wall_to_what_is_not
     goal = sequencer.goal(world, _tick(0))
     assert goal.command == labels.BREAK and goal.block == ORE and goal.kind == "minecraft:infested_cobblestone"
     world.set_block(*ORE, "minecraft:bedrock")
-    assert sequencer.goal(world, _tick(1)) is None and sequencer.mined == 1
-    assert Sequencer(("minecraft:diamond_ore",)).goal(world, _tick(0)) is None
+    idle = sequencer.goal(world, _tick(1))
+    assert idle.command == labels.GO and idle.point == (0.5, 65.0, 0.5) and sequencer.mined == 1  # stay put
+    assert Sequencer(("minecraft:diamond_ore",)).goal(world, _tick(0)).command == labels.GO
 
     world = World()
     world.put_chunk(_far_chunk())
@@ -57,7 +58,8 @@ def test_live_answers_every_tick_and_waits_for_the_world_first(session, tmp_path
     live = Live(policy, vocab, block_names(["tungsten"]), 24.0, seed=0)
     replies = [live.step(tick) for tick in read_ticks(session)]
     assert all(reply["keys"] == [] and reply["yaw"] == 0.0 for reply in replies[:20])
-    assert replies[25]["goal"] == [labels.BREAK, 0.5, 65.5, 3.5] and replies[40]["goal"] is None  # mined at 30
+    assert replies[25]["goal"] == [labels.BREAK, 0.5, 65.5, 3.5]
+    assert replies[40]["goal"] == [labels.GO, 0.5, 65.0, 0.5]  # mined at tick 30, nothing left: stay put
     assert all(abs(r["yaw"]) <= 60 and abs(r["pitch"]) <= 30 and 0 <= r["slot"] < 9 for r in replies[20:])
     assert live.step({"t": 99, "ev": []})["keys"] == []  # no player: nothing is pressed
 

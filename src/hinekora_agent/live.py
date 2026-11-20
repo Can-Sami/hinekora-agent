@@ -19,7 +19,7 @@ from . import geometry as geo
 from .actions import KEYS, PITCH_MAX, YAW_MAX, bin_centres
 from .dataset import BLOCK_KEYS, _lookup
 from .features import NEIGHBOURS, OBSERVATION, SHAPES, Extractor, _in_sight
-from .labels import BREAK, CARROT, GO, Goal
+from .labels import BREAK, CARROT, GO, REACH, Goal
 from .model import Config, Policy
 from .plan import Ground, carrot
 from .world import World
@@ -28,9 +28,10 @@ PORT = 25599
 WARM_UP = 20  # ticks before the first input: the chunks around the player arrive over the first few
 CANDIDATES = 12  # nearest wanted blocks tried, in order, until one can be walked to
 SIGHT = 24  # blocks each way the sequencer looks and plans in
-REACH = 4.5  # eye to block centre before BREAK is given; under the 5 a BREAK was labelled from
 PATIENCE = 200  # ticks on one block, walking or mining, before trying another
 REPLAN = 40  # ticks between plans for the same block: other players change the world too
+RETRY = 10  # ticks between looks around while there is nothing to mine
+NEAR = 6  # blocks each way that matter for whether a block in reach is in view
 COLOURS = ("white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan",
            "purple", "blue", "brown", "green", "red", "black")  # fmt: skip
 ALIASES = {
@@ -68,9 +69,10 @@ class Sequencer:
         self.way: list[np.ndarray] = []
         self.progress = 0
         self.age = 0  # ticks on this block
-        self.planned = 0  # ticks since the way was planned
+        self.planned = REPLAN  # ticks since the last plan; the first tick makes one
         self.avoid: dict[tuple[int, int, int], int] = {}  # blocks given up on -> ticks left
         self.mined = 0
+        self.breaking = False  # BREAK has been given for this block; it stays BREAK while in reach
 
     def goal(self, world: World, tick: dict) -> Goal | None:
         pos = np.array(tick["p"], dtype=np.float64)
@@ -81,44 +83,49 @@ class Sequencer:
         self.planned += 1
         if self.block is not None and world.names[world.block(*self.block)] != self.kind:
             self.mined += 1
-            self.block = None
+            self.block, self.planned, self.breaking = None, REPLAN, False  # on to the next one at once
         if self.block is not None and self.age > PATIENCE:
             self.avoid[self.block] = 3 * PATIENCE
-            self.block = None
-        cube = None
-        if self.block is None or self.planned > REPLAN:
-            cube, air = world.cube(*centre, SIGHT), world.air()
-            self._choose(world, cube, air, pos, eye, centre)
+            self.block, self.planned, self.breaking = None, REPLAN, False
+        if self.planned >= (REPLAN if self.block is not None else RETRY):
+            self._choose(world, world.cube(*centre, SIGHT), world.open(), pos, eye, centre)
         if self.block is None:
-            return None
+            return Goal(GO, tuple(pos.tolist()))  # nothing to mine in sight: stay put, as a player with no plan does
         middle = np.array(self.block) + 0.5
         if np.linalg.norm(middle - eye) <= REACH:
-            if cube is None:
-                cube, air = world.cube(*centre, SIGHT), world.air()
-            if _in_sight(cube, air, eye, centre, self.block, SIGHT):
+            near = world.cube(*centre, NEAR)
+            if self.breaking or _in_sight(near, world.open(), eye, centre, self.block, NEAR):
+                self.breaking = True
                 return Goal(BREAK, tuple(middle.tolist()), self.block, self.kind)
+        self.breaking = False
         if not self.way:
             return Goal(GO, tuple(middle.tolist()))  # no way known: head for it and let a new plan sort it out
         self.progress, point = carrot(self.way, pos, self.progress, CARROT)
         return Goal(GO, tuple(point.tolist()))
 
     def _choose(self, world: World, cube, air, pos, eye, centre) -> None:
-        """Keeps the current block if there is still a way to it, else the nearest one there is a way to."""
-        ground = Ground(cube, air)
-        start = self._feet(ground, pos, centre)
-        wanted = self._nearest(world, cube, air, eye, centre)
-        if self.block in wanted:
-            wanted.remove(self.block)
-            wanted.insert(0, self.block)
-        for block in wanted:
-            way = self._way(ground, cube, air, start, block, centre)
-            if way is None:
-                continue
-            if block != self.block:
-                self.block, self.kind, self.age = block, world.names[world.block(*block)], 0
-            self.way, self.progress, self.planned = way, 0, 0
+        """The block to go for: one that can be mined from here, else the nearest one there is a way to."""
+        if self.breaking:
+            self.planned = 0  # being mined: a nearer one must not pull the aim away half way through
             return
-        self.block, self.way = None, []
+        wanted = self._nearest(world, cube, air, eye, centre)
+        if self.block is not None:  # the one already being walked to comes first
+            wanted = [self.block, *(block for block in wanted if block != self.block)]
+        found = next(((block, []) for block in wanted if self._minable(cube, air, eye, centre, block)), None)
+        if found is None:
+            ground = Ground(cube, air)
+            start = self._feet(ground, pos, centre)
+            walks = ((block, self._way(ground, cube, air, start, block, centre)) for block in wanted)
+            found = next(((block, way) for block, way in walks if way is not None), (None, []))
+        block, self.way = found
+        if block != self.block and block is not None:
+            self.kind, self.age = world.names[world.block(*block)], 0
+        self.block, self.progress, self.planned = block, 0, 0
+
+    @staticmethod
+    def _minable(cube, air, eye, centre, block) -> bool:
+        """In reach and in view from where the player stands."""
+        return np.linalg.norm(np.array(block) + 0.5 - eye) <= REACH and _in_sight(cube, air, eye, centre, block, SIGHT)
 
     def _way(self, ground: Ground, cube, air, start, block, centre) -> list[np.ndarray] | None:
         """Feet positions from `start` to the nearest place the block can be mined from; None if there is none."""
@@ -127,7 +134,7 @@ class Sequencer:
         spots = np.zeros(cube.shape, dtype=bool)
         for y, z, x in np.argwhere(ground.stand[low[0] : high[0], low[1] : high[1], low[2] : high[2]]) + low:
             eye = np.array([x, y, z]) - SIGHT + centre + (0.5, geo.EYE, 0.5)
-            if np.linalg.norm(np.array(block) + 0.5 - eye) <= REACH - 0.5:
+            if np.linalg.norm(np.array(block) + 0.5 - eye) <= REACH - 1.0:
                 spots[y, z, x] = _in_sight(cube, air, eye, centre, block, SIGHT)
         if start is None or not spots.any():
             return None

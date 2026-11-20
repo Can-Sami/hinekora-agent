@@ -19,7 +19,7 @@ GO, BREAK = 1, 2
 REACH = 5.0  # blocks from the eye to the block's centre
 BREAK_LEAD = 100  # ticks: a BREAK starts at most this long before the block goes
 CARROT = 6.0  # blocks ahead along the player's own path
-CARROT_TICKS = 200  # nothing further ahead than this is where the player is going now
+CARROT_TICKS = 40  # two seconds: a player who waits and then walks is waiting now, not walking
 
 
 @dataclass(frozen=True)

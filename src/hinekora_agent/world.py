@@ -6,6 +6,11 @@ import numpy as np
 
 AIR = ("minecraft:air", "minecraft:cave_air", "minecraft:void_air")
 SIDE = 16
+# blocks a player walks and looks through; the features do not use this (there, anything but air is solid)
+THIN = (
+    "minecraft:snow", "minecraft:light", "minecraft:torch", "minecraft:wall_torch", "minecraft:redstone_torch",
+    "minecraft:rail", "minecraft:tripwire", "minecraft:string", "minecraft:short_grass", "minecraft:fern",
+)  # fmt: skip
 
 
 def bare(name: str) -> str:
@@ -23,6 +28,7 @@ class World:
         # (chunk x, chunk z) -> {section y -> int (whole section) or uint16 [y][z][x]}
         self._columns: dict[tuple[int, int], dict[int, int | np.ndarray]] = {}
         self._air = np.ones(1, dtype=bool)
+        self._open = np.ones(1, dtype=bool)
 
     def id_of(self, name: str) -> int:
         name = bare(name)
@@ -38,6 +44,12 @@ class World:
         if len(self._air) != len(self.names):
             self._air = np.array([n in AIR for n in self.names])
         return self._air
+
+    def open(self) -> np.ndarray:
+        """Lookup table: open()[id] is True for air and for blocks too thin to stand in the way."""
+        if len(self._open) != len(self.names):
+            self._open = np.array([n in AIR or n in THIN or n.endswith(("_carpet", "_button")) for n in self.names])
+        return self._open
 
     def clear(self) -> None:
         """A new world: nothing from the old one is there any more. Ids are kept."""

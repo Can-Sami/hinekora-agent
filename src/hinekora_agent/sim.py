@@ -9,6 +9,7 @@ It is not the game. Every block is a whole cube, nobody else is there, items do 
 nothing fights back. It answers "does the policy get to the block and mine it", not "is it safe".
 """
 
+import copy
 import itertools
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,7 +17,10 @@ from pathlib import Path
 import numpy as np
 
 from . import geometry as geo
-from .live import Decode, Live
+from .dataset import MINUTE, VAL_EVERY
+from .features import Extractor
+from .labels import find_breaks, slim
+from .live import ALIASES, WARM_UP, Decode, Live
 from .model import Policy
 from .session import load_meta, read_ticks
 from .world import World
@@ -26,6 +30,7 @@ GRAVITY, DRAG = 0.08, 0.98
 SLIP = 0.6 * 0.91  # what is left of the speed after a tick on the ground
 REACH = 4.5
 GONE = "minecraft:bedrock"  # what Hypixel leaves where an ore was
+LEAD = 20  # real ticks the policy watches before it takes over
 
 
 @dataclass
@@ -49,7 +54,7 @@ class Sim:
         self.time = 0
 
     def _solid(self, low: np.ndarray, high: np.ndarray) -> bool:
-        air = self.world.air()
+        air = self.world.open()
         spans = (range(int(np.floor(a)), int(np.floor(b)) + 1) for a, b in zip(low, high, strict=True))
         return any(not air[self.world.block(*cell)] for cell in itertools.product(*spans))
 
@@ -85,14 +90,15 @@ class Sim:
         for distance in np.arange(0.05, REACH, 0.05):
             cell = tuple(int(v) for v in np.floor(eye + heading * distance))
             block = self.world.block(*cell)
-            if not self.world.air()[block]:
+            if not self.world.open()[block]:
                 return {"b": list(cell), "id": self.world.names[block], "f": "north", "d": round(float(distance), 2)}
         return None
 
     def tick(self, action: dict) -> dict:
         """Plays one tick with the given keys, turn and slot; returns the recorder line for it."""
         player, keys = self.player, set(action.get("keys", ()))
-        events = [] if self.time else [{"k": "ents", "v": []}]  # nobody else is here
+        # the first tick clears what the recording left behind: nobody else is here, no screen is open
+        events = [] if self.time else [{"k": "ents", "v": []}, {"k": "screen", "v": None}]
         player.yaw += action.get("yaw", 0.0)
         player.pitch = float(np.clip(player.pitch + action.get("pitch", 0.0), -90.0, 90.0))
         player.slot = action.get("slot", player.slot)
@@ -142,25 +148,75 @@ class Sim:
         return line
 
 
-def rollout(policy: Policy, vocab: dict, session: Path, start: int, kinds: tuple[str, ...], ticks: int,
-            decode: Decode = Decode(), seed: int = 0, speed: float = 0.1, break_ticks: int = 15) -> dict:  # fmt: skip  # noqa: B008
-    """Replays `session` up to tick `start`, then lets the policy play the sim for `ticks`. Returns what happened."""
-    meta = load_meta(session)
-    live = Live(policy, vocab, kinds, float(meta.get("sampling", {}).get("entityRadius", 24.0)), decode, seed)
-    last = None
-    for tick in itertools.islice(read_ticks(session), start + 1):
-        live.step(tick)
-        last = tick if "p" in tick else last
-    if last is None:
-        raise ValueError(f"no player in {session.name} up to tick {start}")
+@dataclass(frozen=True)
+class Start:
+    """A moment to take over from: just before the player went on to mine a block of one of `kinds`."""
+
+    session: Path
+    tick: int
+    kinds: tuple[str, ...]
+    human_broken: int  # what the player mined in the ticks that follow
+
+
+def family(kind: str) -> tuple[str, ...]:
+    """The blocks that count as the same thing to mine: a gemstone is any of its colours and shapes."""
+    return next((names for names in ALIASES.values() if kind in names), (kind,))
+
+
+def find_starts(session: Path, ticks: int, every: int = 4) -> list[Start]:
+    """Take-over moments in the minutes training never saw, at most one per `ticks`."""
+    breaks = find_breaks(slim(read_ticks(session)))
+    at = np.array([found.tick for found in breaks])
+    out: list[Start] = []
+    for found in breaks:
+        tick = found.tick - 100
+        held_out = (tick // MINUTE) % VAL_EVERY == VAL_EVERY - 1
+        if held_out and tick > 600 and (not out or tick - out[-1].tick > ticks):
+            out.append(Start(session, tick, family(found.kind), int(((at > tick) & (at <= tick + ticks)).sum())))
+    return out[::every]
+
+
+def rollouts(policy: Policy, vocab: dict, starts: list[Start], ticks: int, decode: Decode | None = None,
+             seed: int = 0, speed: float = 0.36, break_ticks: int = 15, watch=None):  # fmt: skip
+    """For each start (all of one session): the policy plays the sim for `ticks`. Yields what happened.
+
+    `watch(start, line, action, live)` is called after every simulated tick."""
+    if not starts:
+        return
+    session = starts[0].session
+    base = Extractor(float(load_meta(session).get("sampling", {}).get("entityRadius", 24.0)))
+    waiting = sorted(starts, key=lambda start: start.tick)
+    running: list[tuple[Start, Live]] = []
+    for index, tick in enumerate(read_ticks(session)):
+        base.apply(tick)
+        for _, live in running:
+            live.step(tick)  # the last real ticks before the take-over, so its memory is not empty
+        if waiting and index == waiting[0].tick - LEAD:
+            start = waiting.pop(0)
+            live = Live(policy, vocab, start.kinds, base.entity_range, decode or Decode(), seed)
+            live.extractor = copy.deepcopy(base)
+            running.append((start, live))
+        if running and index == running[0][0].tick and "p" in tick:
+            start, live = running.pop(0)
+            yield _play(live, tick, start, ticks, speed, break_ticks, watch)
+        elif running and index == running[0][0].tick:
+            running.pop(0)
+        if not waiting and not running:
+            return
+
+
+def _play(live: Live, tick: dict, start: Start, ticks: int, speed: float, break_ticks: int, watch) -> dict:
+    live.ticks = max(live.ticks, WARM_UP)
     world = live.extractor.world  # shared: the sim changes it and tells the policy through "blk" events too
-    sim = Sim(world, Player(np.array(last["p"], dtype=np.float64), *last["r"], slot=last.get("slot", 0)),
-              kinds, speed, break_ticks)  # fmt: skip
+    player = Player(np.array(tick["p"], dtype=np.float64), *tick["r"], slot=tick.get("slot", 0))
+    sim = Sim(world, player, start.kinds, speed, break_ticks)
     action = {"keys": [], "yaw": 0.0, "pitch": 0.0}
     trace = {"pos": [], "yaw": [], "pitch": [], "command": [], "keys": [], "on_goal": [], "wall": []}
     for _ in range(ticks):
         line = sim.tick(action)
         action = live.step(line)
+        if watch:
+            watch(start, line, action, live)
         goal = action.get("goal")
         block = live.sequencer.block
         trace["pos"].append(line["p"])
@@ -170,7 +226,8 @@ def rollout(policy: Policy, vocab: dict, session: Path, start: int, kinds: tuple
         trace["keys"].append(action["keys"])
         trace["on_goal"].append(bool(block and line.get("look", {}).get("b") == list(block)))
         trace["wall"].append("hc" in line)
-    return summarise(trace) | {"broken": sim.broken}
+    return summarise(trace) | {"broken": sim.broken, "human_broken": start.human_broken,
+                               "session": start.session.name, "start": start.tick}  # fmt: skip
 
 
 def summarise(trace: dict) -> dict:
@@ -186,3 +243,11 @@ def summarise(trace: dict) -> dict:
         "flips": round(float((np.sign(yaw[1:]) * np.sign(yaw[:-1]) < 0).mean()), 3),  # share of ticks reversing
         **pressed,
     }  # fmt: skip
+
+
+def mean(results: list[dict]) -> dict:
+    """The average of every number over the rollouts, and how many there were."""
+    keys = [key for key, value in (results[0] if results else {}).items() if isinstance(value, int | float)]
+    return {"rollouts": len(results)} | {
+        key: round(float(np.mean([r[key] for r in results])), 2) for key in keys if key != "start"
+    }
