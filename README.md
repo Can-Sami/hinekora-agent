@@ -70,10 +70,10 @@ Two rules the features follow:
 ## The simulator
 
 `hka sim` takes moments from the held-out minutes, 5 s before the player mined
-something, and lets the checkpoint play from there for 30 s: vanilla walking
+something, and lets the checkpoint play from there for 20 s: vanilla walking
 physics on the recorded world, a view that turns, wanted blocks that break
 after 15 ticks of being hit. It prints, per start and on average, the blocks
-broken next to what the player broke in the same 30 s, the distance walked,
+broken next to what the player broke in the same 20 s, the distance walked,
 ticks spent against a wall, and how the camera moved (`turn`, `jitter`,
 `flips`) so it can be compared with a hand on a mouse.
 
@@ -104,6 +104,13 @@ there, and nothing here tries to make it look like anything else.
 
 Works: labels, extraction, training, the planner and sequencer, the simulator,
 and the loop that plays a checkpoint in the game.
+
+On 21 Nov 2026, from 5 hours of recordings, the best checkpoint broke 7.7
+blocks in 20 s of simulator against the player's 12.0 in the same 20 s (100
+held-out starts). BREAK is the stronger half: once a block is within reach it
+is on it in about 5 ticks. GO is the weaker one: given the player's own path
+it gets about 60% of the way in the same time and spends much of it against
+walls. In the game it has only been tried before these commands existed.
 
 Not built yet:
 
