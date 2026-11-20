@@ -70,11 +70,11 @@ def test_served_over_a_socket(session, tmp_path):
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     up = threading.Event()
-    args = (checkpoint, ["tungsten"], port, Decode(camera="mode"), up.set)
+    args = (checkpoint, ["glacite"], port, Decode(camera="mode"), up.set)
     threading.Thread(target=serve, args=args, daemon=True).start()
     assert up.wait(10)
     with socket.create_connection(("127.0.0.1", port)) as game, game.makefile("rwb") as stream:
-        stream.write(b'{"hello": 1, "entityRadius": 12.0}\n')
+        stream.write(b'{"hello": 1, "entityRadius": 12.0, "kinds": ["tungsten"]}\n')
         for tick in list(read_ticks(session))[:25]:
             stream.write(json.dumps(tick).encode() + b"\n")
             stream.flush()

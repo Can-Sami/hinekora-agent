@@ -53,7 +53,10 @@ def block_names(kinds: list[str]) -> tuple[str, ...]:
 class Decode:
     """How the policy's probabilities become one action."""
 
-    camera: str = "sample"  # "sample" from the predicted bins, their "mean", or the "mode"
+    # "sample" from the predicted bins, their "mean", the "mode", or "ensemble": the mean of what the
+    # last few ticks each predicted for this tick, which is steadier than any one of them
+    camera: str = "sample"
+    ensemble: int = 3
     temperature: float = 0.7
     keys: str = "threshold"  # "threshold" at one half, or "sample" from the sharpened probability
     sharpen: float = 3.0  # in "sample": p^a / (p^a + (1-p)^a); higher leaves a held key alone
@@ -176,7 +179,7 @@ class Live:
         self.policy, self.vocab, self.decode = policy, vocab, decode
         self.extractor = Extractor(entity_range)
         self.sequencer = Sequencer(kinds)
-        self.held = dict.fromkeys(KEYS, False)
+        self.plans: list[dict[str, torch.Tensor]] = []  # expected turns per tick ahead, newest first
         self.memory: torch.Tensor | None = None
         self.rng = torch.Generator()
         if seed is not None:
@@ -198,11 +201,15 @@ class Live:
         if self.ticks <= WARM_UP:
             return IDLE | {"slot": tick.get("slot", 0)}
         first = {name: values[0, 0, 0] for name, values in logits.items()}
+        if self.decode.camera == "ensemble":
+            plan = {name: torch.softmax(logits[name][0, 0], -1) @ torch.from_numpy(bin_centres(limit)).float()
+                    for name, limit in (("yaw", YAW_MAX), ("pitch", PITCH_MAX))}  # fmt: skip
+            self.plans = [plan, *self.plans][: self.decode.ensemble]
         return {
             "keys": self._keys(first["keys"]),
             "slot": int(first["slot"].argmax()),
-            "yaw": self._turn(first["yaw"], YAW_MAX),
-            "pitch": self._turn(first["pitch"], PITCH_MAX),
+            "yaw": self._turn("yaw", first["yaw"], YAW_MAX),
+            "pitch": self._turn("pitch", first["pitch"], PITCH_MAX),
             "goal": [goal.command, *(round(v, 2) for v in goal.point)] if goal else None,
         }
 
@@ -215,8 +222,11 @@ class Live:
         down = torch.rand(len(KEYS), generator=self.rng) < chance
         return [key for key, is_down in zip(KEYS, down.tolist(), strict=True) if is_down]
 
-    def _turn(self, logits: torch.Tensor, limit: float) -> float:
+    def _turn(self, name: str, logits: torch.Tensor, limit: float) -> float:
         centres = torch.from_numpy(bin_centres(limit)).float()
+        if self.decode.camera == "ensemble":  # the plan made i ticks ago said this about now at index i
+            said = [float(plan[name][age]) for age, plan in enumerate(self.plans)]
+            return round(sum(said) / len(said), 3)
         if self.decode.camera == "mean":
             return round(float(torch.softmax(logits, -1) @ centres), 3)
         if self.decode.camera == "mode" or self.decode.temperature <= 0:
@@ -260,22 +270,22 @@ def serve(checkpoint: Path, kinds: list[str], port: int = PORT, decode: Decode =
     """Answers one game at a time on 127.0.0.1; each connection starts from an empty world."""
     torch.set_num_threads(2)
     policy, vocab = load_policy(checkpoint)
-    wanted = block_names(kinds)
     with socket.create_server(("127.0.0.1", port)) as server:
-        print(f"policy {checkpoint} going for {', '.join(wanted)}; waiting on 127.0.0.1:{port}", flush=True)
+        print(f"policy {checkpoint}; waiting on 127.0.0.1:{port}", flush=True)
         if ready:
             ready()
         while True:
             connection, _ = server.accept()
             connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             with connection, connection.makefile("rwb") as stream:
-                _play(stream, policy, vocab, wanted, decode)
+                _play(stream, policy, vocab, kinds, decode)
 
 
-def _play(stream, policy: Policy, vocab: dict, wanted: tuple[str, ...], decode: Decode) -> None:
+def _play(stream, policy: Policy, vocab: dict, kinds: list[str], decode: Decode) -> None:
     hello = json.loads(stream.readline() or "{}")
+    wanted = block_names(hello.get("kinds") or kinds)  # the game's menu says what to mine; --kind is the fallback
     live = Live(policy, vocab, wanted, float(hello.get("entityRadius", 24.0)), decode)
-    print(f"game connected: {hello}", flush=True)
+    print(f"game connected: {hello}; going for {', '.join(wanted)[:200]}", flush=True)
     spent, slowest = 0.0, 0.0
     try:
         for line in stream:
