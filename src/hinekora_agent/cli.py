@@ -1,4 +1,4 @@
-"""hka extract | train"""
+"""hka extract | train | serve"""
 
 import argparse
 from pathlib import Path
@@ -27,6 +27,13 @@ def main() -> None:
     train.add_argument("--device", default="auto")
     train.add_argument("--threads", type=int, default=4)
 
+    serve = commands.add_parser("serve", help="play: answer the mod's Agent feature with the policy's inputs")
+    serve.add_argument("--run", type=Path, required=True, help="a training output folder, or a policy.pt")
+    serve.add_argument("--kind", action="append", required=True, metavar="NAME",
+                       help="what to mine: tungsten, umber, glacite or a block id; repeatable")  # fmt: skip
+    serve.add_argument("--port", type=int, default=25599)
+    serve.add_argument("--temperature", type=float, default=0.7, help="camera sampling; 0 takes the likeliest turn")
+
     args = parser.parse_args()
     if args.command == "extract":
         from .features import VERSION, extract
@@ -38,6 +45,11 @@ def main() -> None:
             if not args.force and done.exists() and f'"version": {VERSION},' in done.read_text():
                 continue
             print(extract(session, out), flush=True)
+    elif args.command == "serve":
+        from .live import serve as play
+
+        checkpoint = args.run / "policy.pt" if args.run.is_dir() else args.run
+        play(checkpoint, args.kind, args.port, args.temperature)
     else:
         from .model import Config
         from .train import Run
