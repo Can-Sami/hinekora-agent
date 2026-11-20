@@ -24,6 +24,7 @@ def main() -> None:
     train.add_argument("--eval-every", type=int, default=0, metavar="STEPS")
     train.add_argument("--lr", type=float, default=3e-4)
     train.add_argument("--change-weight", type=float, default=1.0, help="weight of ticks where a key changes")
+    train.add_argument("--blind", action="store_true", help="hide the player's own velocity, sprint and sneak")
     train.add_argument("--overfit", type=int, default=0, metavar="WINDOWS")
     train.add_argument("--device", default="auto")
     train.add_argument("--threads", type=int, default=4)
@@ -88,6 +89,6 @@ def main() -> None:
         from .train import train as fit
 
         run = Run(args.features, args.out, steps=args.steps, batch=args.batch, overfit=args.overfit,
-                  eval_every=args.eval_every, lr=args.lr, change_weight=args.change_weight,
+                  eval_every=args.eval_every, lr=args.lr, change_weight=args.change_weight, blind=args.blind,
                   device=args.device, threads=args.threads)  # fmt: skip
         fit(run, Config(hidden=args.hidden))

@@ -17,7 +17,7 @@ import torch
 
 from . import geometry as geo
 from .actions import KEYS, PITCH_MAX, YAW_MAX, bin_centres
-from .dataset import BLOCK_KEYS, _lookup
+from .dataset import BLOCK_KEYS, MOTION, _lookup
 from .features import NEIGHBOURS, OBSERVATION, SHAPES, Extractor, _in_sight
 from .labels import BREAK, CARROT, GO, REACH, Goal
 from .model import Config, Policy
@@ -29,6 +29,7 @@ WARM_UP = 20  # ticks before the first input: the chunks around the player arriv
 CANDIDATES = 12  # nearest wanted blocks tried, in order, until one can be walked to
 SIGHT = 24  # blocks each way the sequencer looks and plans in
 PATIENCE = 200  # ticks on one block, walking or mining, before trying another
+ASTRAY = 60  # ticks of BREAK without the crosshair on the block before trying another
 REPLAN = 40  # ticks between plans for the same block: other players change the world too
 RETRY = 10  # ticks between looks around while there is nothing to mine
 NEAR = 6  # blocks each way that matter for whether a block in reach is in view
@@ -76,6 +77,7 @@ class Sequencer:
         self.avoid: dict[tuple[int, int, int], int] = {}  # blocks given up on -> ticks left
         self.mined = 0
         self.breaking = False  # BREAK has been given for this block; it stays BREAK while in reach
+        self.astray = 0  # ticks of BREAK in a row with the crosshair somewhere else
 
     def goal(self, world: World, tick: dict) -> Goal | None:
         pos = np.array(tick["p"], dtype=np.float64)
@@ -86,12 +88,14 @@ class Sequencer:
         self.planned += 1
         if self.block is not None and world.names[world.block(*self.block)] != self.kind:
             self.mined += 1
-            self.block, self.planned, self.breaking = None, REPLAN, False  # on to the next one at once
-        if self.block is not None and self.age > PATIENCE:
+            self.block, self.planned, self.breaking, self.astray = None, REPLAN, False, 0  # the next one, at once
+        self._follow(world, tick)
+        if self.block is not None and (self.age > PATIENCE or self.astray > ASTRAY):
             self.avoid[self.block] = 3 * PATIENCE
-            self.block, self.planned, self.breaking = None, REPLAN, False
+            self.block, self.planned, self.breaking, self.astray = None, REPLAN, False, 0
         if self.planned >= (REPLAN if self.block is not None else RETRY):
-            self._choose(world, world.cube(*centre, SIGHT), world.open(), pos, eye, centre)
+            view = geo.direction(np.array(tick["r"][0]), np.array(tick["r"][1]))
+            self._choose(world, world.cube(*centre, SIGHT), world.open(), pos, eye, centre, view)
         if self.block is None:
             return Goal(GO, tuple(pos.tolist()))  # nothing to mine in sight: stay put, as a player with no plan does
         middle = np.array(self.block) + 0.5
@@ -106,19 +110,36 @@ class Sequencer:
         self.progress, point = carrot(self.way, pos, self.progress, CARROT)
         return Goal(GO, tuple(point.tolist()))
 
-    def _choose(self, world: World, cube, air, pos, eye, centre) -> None:
-        """The block to go for: one that can be mined from here, else the nearest one there is a way to."""
+    def _follow(self, world: World, tick: dict) -> None:
+        """If the policy is mining another wanted block, that one is the goal now: the plan follows the hands."""
+        look, dig = tick.get("look") or {}, tick.get("dig")
+        on_goal = self.block is not None and look.get("b") == list(self.block)
+        self.astray = 0 if on_goal or not self.breaking else self.astray + 1
+        if dig and not on_goal and tuple(dig["b"]) not in self.avoid:
+            name = world.names[world.block(*dig["b"])]
+            if name in self.kinds:
+                self.block, self.kind, self.breaking = tuple(dig["b"]), name, True
+                self.age = self.astray = self.planned = 0
+                self.way = []
+
+    def _choose(self, world: World, cube, air, pos, eye, centre, view) -> None:
+        """The block to go for: of those that can be mined from here the one nearest the crosshair, as a
+        player sweeping a vein takes them; else the nearest one there is a way to."""
         if self.breaking:
-            self.planned = 0  # being mined: a nearer one must not pull the aim away half way through
+            self.planned = 0  # being mined: another one must not pull the aim away half way through
             return
         wanted = self._nearest(world, cube, air, eye, centre)
-        if self.block is not None:  # the one already being walked to comes first
-            wanted = [self.block, *(block for block in wanted if block != self.block)]
-        found = next(((block, []) for block in wanted if self._minable(cube, air, eye, centre, block)), None)
+        off = [1.0 - (np.array(block) + 0.5 - eye) @ view / np.linalg.norm(np.array(block) + 0.5 - eye)
+               for block in wanted]  # fmt: skip
+        by_view = [wanted[i] for i in np.argsort(off)]
+        found = next(((block, []) for block in by_view if self._minable(cube, air, eye, centre, block)), None)
         if found is None:
             ground = Ground(cube, air)
             start = self._feet(ground, pos, centre)
-            walks = ((block, self._way(ground, cube, air, start, block, centre)) for block in wanted)
+            ahead = wanted[:CANDIDATES]
+            if self.block is not None:  # the one already being walked to comes first
+                ahead = [self.block, *(block for block in ahead if block != self.block)]
+            walks = ((block, self._way(ground, cube, air, start, block, centre)) for block in ahead)
             found = next(((block, way) for block, way in walks if way is not None), (None, []))
         block, self.way = found
         if block != self.block and block is not None:
@@ -128,7 +149,8 @@ class Sequencer:
     @staticmethod
     def _minable(cube, air, eye, centre, block) -> bool:
         """In reach and in view from where the player stands."""
-        return np.linalg.norm(np.array(block) + 0.5 - eye) <= REACH and _in_sight(cube, air, eye, centre, block, SIGHT)
+        near = np.linalg.norm(np.array(block) + 0.5 - eye) <= REACH - 0.5
+        return bool(near) and _in_sight(cube, air, eye, centre, block, SIGHT)
 
     def _way(self, ground: Ground, cube, air, start, block, centre) -> list[np.ndarray] | None:
         """Feet positions from `start` to the nearest place the block can be mined from; None if there is none."""
@@ -168,7 +190,7 @@ class Sequencer:
         where = found[exposed][:, [2, 0, 1]] - SIGHT + centre  # (y, z, x) -> (x, y, z)
         order = np.argsort(np.linalg.norm(where + 0.5 - eye, axis=1))
         blocks = [tuple(int(v) for v in where[i]) for i in order]
-        return [block for block in blocks if block not in self.avoid][:CANDIDATES]
+        return [block for block in blocks if block not in self.avoid]
 
 
 class Live:
@@ -177,6 +199,7 @@ class Live:
     def __init__(self, policy: Policy, vocab: dict, kinds: tuple[str, ...], entity_range: float,
                  decode: Decode = Decode(), seed: int | None = None) -> None:  # fmt: skip  # noqa: B008
         self.policy, self.vocab, self.decode = policy, vocab, decode
+        self.blind = bool(vocab.get("blind"))  # trained without its own motion: it must not see it here either
         self.extractor = Extractor(entity_range)
         self.sequencer = Sequencer(kinds)
         self.plans: list[dict[str, torch.Tensor]] = []  # expected turns per tick ahead, newest first
@@ -248,6 +271,9 @@ class Live:
                 value = self._blocks[value]
             elif key == "hotbar":
                 value = self._items[value]
+            elif key == "self" and self.blind:
+                value = value.copy()
+                value[MOTION] = 0.0
             elif value.dtype in (np.uint8, np.uint16):
                 value = value.astype(np.int64)
             out[key] = torch.as_tensor(np.array(value))[None, None]

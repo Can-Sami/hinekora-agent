@@ -10,7 +10,7 @@ import torch
 from torch.nn import functional as fn
 
 from .actions import PITCH_MAX, YAW_MAX, bin_centres, from_bin
-from .dataset import Windows, build_vocab, load_session, windows
+from .dataset import MOTION, Windows, build_vocab, load_session, windows
 from .features import OBSERVATION
 from .labels import BREAK, GO
 from .model import Config, Policy
@@ -28,6 +28,7 @@ class Run:
     stride: int = 64
     lr: float = 3e-4
     change_weight: float = 1.0  # how much more a key going down or up counts than a key staying as it was
+    blind: bool = False  # hide the player's own motion, so "keep doing what I was doing" cannot be read off it
     eval_every: int = 0  # steps between held-out checks; the best one is the checkpoint kept
     overfit: int = 0  # train and test on this many windows: proves the wiring, nothing else
     device: str = "auto"
@@ -138,6 +139,10 @@ def train(run: Run, config: Config = Config()) -> dict[str, float]:  # noqa: B00
         raise SystemExit(f"no extracted sessions under {run.features}; run `hka extract` first")
     vocab = build_vocab(folders)
     sessions = [load_session(folder, vocab) for folder in folders]
+    if run.blind:
+        vocab["blind"] = True  # travels with the checkpoint: playing has to hide the same things
+        for arrays in sessions:
+            arrays["self"][:, MOTION] = 0.0
     every = windows(sessions, run.length, run.stride)
     held_out = [w for w in every if w.validation]
     learn = [w for w in every if not w.validation]
