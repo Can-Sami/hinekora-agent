@@ -52,15 +52,20 @@ def block_names(kinds: list[str]) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class Decode:
-    """How the policy's probabilities become one action."""
+    """How the policy's probabilities become one action. The defaults are what did best in the simulator."""
 
-    # "sample" from the predicted bins, their "mean", the "mode", or "ensemble": the mean of what the
-    # last few ticks each predicted for this tick, which is steadier than any one of them
-    camera: str = "sample"
+    # "mean" of the predicted bins: a steady turn towards where the policy wants to look. "sample" draws a
+    # bin instead (jumpier, nearer to how the turns were recorded), "mode" takes the likeliest, "ensemble"
+    # averages what the last few ticks each predicted for this one
+    camera: str = "mean"
+    temperature: float = 0.7  # "sample" only
     ensemble: int = 3
-    temperature: float = 0.7
-    keys: str = "threshold"  # "threshold" at one half, or "sample" from the sharpened probability
-    sharpen: float = 3.0  # in "sample": p^a / (p^a + (1-p)^a); higher leaves a held key alone
+    still: float = 0.2  # degrees: a "mean" or "ensemble" turn smaller than this is no turn at all
+    # "sticky": a key that is up goes down by a draw from the sharpened probability, so a walk or a jump the
+    # policy gives a small chance for several ticks does start; a key that is down stays down until the
+    # policy gives it under one half. "sample" draws every tick, "threshold" presses at one half
+    keys: str = "sticky"
+    sharpen: float = 1.5  # p^a / (p^a + (1-p)^a) before the draw
 
 
 class Sequencer:
@@ -203,6 +208,7 @@ class Live:
         self.extractor = Extractor(entity_range)
         self.sequencer = Sequencer(kinds)
         self.plans: list[dict[str, torch.Tensor]] = []  # expected turns per tick ahead, newest first
+        self.down = torch.zeros(len(KEYS), dtype=torch.bool)
         self.memory: torch.Tensor | None = None
         self.rng = torch.Generator()
         if seed is not None:
@@ -243,15 +249,21 @@ class Live:
         # gives p=0.3 for several ticks running still gets pressed on one of them
         chance = torch.sigmoid(logits * self.decode.sharpen)
         down = torch.rand(len(KEYS), generator=self.rng) < chance
+        if self.decode.keys == "sticky":  # starting is a draw, as above; letting go is the policy's plain say
+            down = torch.where(self.down, logits > 0, down)
+        self.down = down
         return [key for key, is_down in zip(KEYS, down.tolist(), strict=True) if is_down]
+
+    def _steady(self, turn: float) -> float:
+        return round(turn, 3) if abs(turn) >= self.decode.still else 0.0
 
     def _turn(self, name: str, logits: torch.Tensor, limit: float) -> float:
         centres = torch.from_numpy(bin_centres(limit)).float()
         if self.decode.camera == "ensemble":  # the plan made i ticks ago said this about now at index i
             said = [float(plan[name][age]) for age, plan in enumerate(self.plans)]
-            return round(sum(said) / len(said), 3)
+            return self._steady(sum(said) / len(said))
         if self.decode.camera == "mean":
-            return round(float(torch.softmax(logits, -1) @ centres), 3)
+            return self._steady(float(torch.softmax(logits, -1) @ centres))
         if self.decode.camera == "mode" or self.decode.temperature <= 0:
             return round(float(centres[logits.argmax()]), 3)
         # a bin drawn from what the policy predicts: the mean of two ways to turn would be neither

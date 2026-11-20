@@ -27,7 +27,8 @@ class Run:
     length: int = 128
     stride: int = 64
     lr: float = 3e-4
-    change_weight: float = 1.0  # how much more a key going down or up counts than a key staying as it was
+    change_weight: float = 4.0  # how much more a key going down or up counts than a key staying as it was
+    keep_all: bool = False  # also write step-N.pt at every check, to choose between them by playing the sim
     blind: bool = False  # hide the player's own motion, so "keep doing what I was doing" cannot be read off it
     eval_every: int = 0  # steps between held-out checks; the best one is the checkpoint kept
     overfit: int = 0  # train and test on this many windows: proves the wiring, nothing else
@@ -164,9 +165,12 @@ def train(run: Run, config: Config = Config()) -> dict[str, float]:  # noqa: B00
     def check(step: int, best: float) -> tuple[dict[str, float], float]:
         result = evaluate(policy, val_set, device, run.batch)
         print(f"step {step:5d}  held out: " + "  ".join(f"{k} {v:.3f}" for k, v in result.items()), flush=True)
+        saved = {"model": policy.state_dict(), "config": config.to_dict(), "vocab": vocab,
+                 "metrics": result, "steps": step}  # fmt: skip
+        if run.keep_all:
+            torch.save(saved, run.out / f"step-{step}.pt")
         if result["loss"] < best:  # weights are only kept from the step that did best on unseen minutes
-            torch.save({"model": policy.state_dict(), "config": config.to_dict(), "vocab": vocab,
-                        "metrics": result, "steps": step}, run.out / "policy.pt")  # fmt: skip
+            torch.save(saved, run.out / "policy.pt")
             (run.out / "metrics.json").write_text(json.dumps(result | {"step": step}, indent=2))
         return result, min(best, result["loss"])
 
