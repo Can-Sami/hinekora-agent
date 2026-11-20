@@ -30,6 +30,7 @@ ALIASES = {
     "glacite": ("minecraft:packed_ice",),
 }
 IDLE = {"keys": [], "yaw": 0.0, "pitch": 0.0}
+_KINDS = {"f": torch.float32, "u": torch.int64, "b": torch.bool}
 
 
 def block_names(kinds: list[str]) -> tuple[str, ...]:
@@ -153,7 +154,11 @@ def load_policy(checkpoint: Path) -> tuple[Policy, dict]:
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
     policy = Policy(Config(**saved["config"]))
     policy.load_state_dict(saved["model"])
-    return policy.eval(), saved["vocab"]
+    policy.eval()
+    with torch.no_grad():  # the first pass is slow; the game should not be the one waiting for it
+        policy({key: torch.zeros((1, 1, *shape), dtype=_KINDS[np.dtype(kind).kind])
+                for key, (shape, kind) in SHAPES.items()})  # fmt: skip
+    return policy, saved["vocab"]
 
 
 def serve(checkpoint: Path, kinds: list[str], port: int = PORT, temperature: float = 0.7,
