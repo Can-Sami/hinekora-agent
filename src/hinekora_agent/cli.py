@@ -30,7 +30,7 @@ def main() -> None:
     serve = commands.add_parser("serve", help="play: answer the mod's Agent feature with the policy's inputs")
     serve.add_argument("--run", type=Path, required=True, help="a training output folder, or a policy.pt")
     serve.add_argument("--kind", action="append", required=True, metavar="NAME",
-                       help="what to mine: tungsten, umber, glacite or a block id; repeatable")  # fmt: skip
+                       help="what to mine: tungsten, umber, glacite, gemstone or a block id; repeatable")  # fmt: skip
     serve.add_argument("--port", type=int, default=25599)
     serve.add_argument("--temperature", type=float, default=0.7, help="camera sampling; 0 takes the likeliest turn")
 

@@ -27,6 +27,8 @@ def test_picker_goes_for_the_wanted_block_in_view_until_it_is_gone():
     world.set_block(*ORE, "minecraft:bedrock")
     assert picker.pick(world, _tick(2)) is None
     assert Picker(("minecraft:diamond_ore",)).pick(world, _tick(0)) is None
+    gems = block_names(["gemstone"])
+    assert len(gems) == 32 and "minecraft:light_blue_stained_glass_pane" in gems
 
 
 def test_live_answers_every_tick_and_waits_for_the_world_first(session, tmp_path):
