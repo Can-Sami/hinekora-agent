@@ -1,13 +1,15 @@
 """The policy playing: the recorder's tick lines come in over a local socket, the next input goes back.
 
 The mod sends exactly what it writes to a recording, so the features here are the ones the policy
-was trained on, computed by the same code. What hindsight gave in training (the block the player
-went on to mine) is chosen here instead: the nearest block of a wanted kind, one in view first.
+was trained on, computed by the same code. What hindsight gave in training is decided here by a
+sequencer: pick a block of a wanted kind, plan a way to a place it can be reached from, give GO
+with a point a few blocks along that way, and BREAK once the block is within reach and in view.
 """
 
 import json
 import socket
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -16,14 +18,19 @@ import torch
 from . import geometry as geo
 from .actions import KEYS, PITCH_MAX, YAW_MAX, bin_centres
 from .dataset import BLOCK_KEYS, _lookup
-from .features import GOAL_HORIZON, NEIGHBOURS, OBSERVATION, RADIUS, SHAPES, Extractor, _in_sight
-from .labels import Break
+from .features import NEIGHBOURS, OBSERVATION, SHAPES, Extractor, _in_sight
+from .labels import BREAK, CARROT, GO, Goal
 from .model import Config, Policy
+from .plan import Ground, carrot
 from .world import World
 
 PORT = 25599
 WARM_UP = 20  # ticks before the first input: the chunks around the player arrive over the first few
-CANDIDATES = 12  # nearest wanted blocks checked for being in view
+CANDIDATES = 12  # nearest wanted blocks tried, in order, until one can be walked to
+SIGHT = 24  # blocks each way the sequencer looks and plans in
+REACH = 4.5  # eye to block centre before BREAK is given; under the 5 a BREAK was labelled from
+PATIENCE = 200  # ticks on one block, walking or mining, before trying another
+REPLAN = 40  # ticks between plans for the same block: other players change the world too
 COLOURS = ("white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan",
            "purple", "blue", "brown", "green", "red", "black")  # fmt: skip
 ALIASES = {
@@ -41,62 +48,128 @@ def block_names(kinds: list[str]) -> tuple[str, ...]:
     return tuple(name for kind in kinds for name in ALIASES.get(kind, (kind,)))
 
 
-class Picker:
-    """Chooses the block to mine and stays with it until it is gone or has taken too long."""
+@dataclass(frozen=True)
+class Decode:
+    """How the policy's probabilities become one action."""
+
+    camera: str = "sample"  # "sample" from the predicted bins, their "mean", or the "mode"
+    temperature: float = 0.7
+    keys: str = "threshold"  # "threshold" at one half, or "sample" from the sharpened probability
+    sharpen: float = 3.0  # in "sample": p^a / (p^a + (1-p)^a); higher leaves a held key alone
+
+
+class Sequencer:
+    """Turns "mine this kind" into the command for each tick."""
 
     def __init__(self, kinds: tuple[str, ...]) -> None:
         self.kinds = kinds
-        self.goal: Break | None = None
-        self.seen = False
-        self.age = 0
-        self.picked = 0
+        self.block: tuple[int, int, int] | None = None
+        self.kind = ""
+        self.way: list[np.ndarray] = []
+        self.progress = 0
+        self.age = 0  # ticks on this block
+        self.planned = 0  # ticks since the way was planned
+        self.avoid: dict[tuple[int, int, int], int] = {}  # blocks given up on -> ticks left
+        self.mined = 0
 
-    def pick(self, world: World, tick: dict) -> Break | None:
-        self.age += 1
-        goal = self.goal
-        there = goal is not None and world.names[world.block(*goal.pos)] == goal.kind
-        if there and self.seen and self.age <= GOAL_HORIZON:
-            return goal
+    def goal(self, world: World, tick: dict) -> Goal | None:
         pos = np.array(tick["p"], dtype=np.float64)
         eye = pos + (0.0, geo.EYE_SNEAKING if tick.get("snk") else geo.EYE, 0.0)
         centre = np.floor(pos).astype(int)
-        cube, air = world.cube(*centre, RADIUS), world.air()
-        found = self._nearest(world, cube, air, eye, centre)
-        target = next((c for c in found if _in_sight(cube, air, eye, centre, c)), None)
-        seen = target is not None
-        target = target or (found[0] if found else None)
-        if target is None:
-            self.goal = None
-        elif goal is None or goal.pos != target or self.age > GOAL_HORIZON:
-            self.picked += 1
-            self.goal, self.age = Break(self.picked, target, world.names[world.block(*target)]), 0
-        self.seen = seen
-        return self.goal
+        self.avoid = {block: left - 1 for block, left in self.avoid.items() if left > 1}
+        self.age += 1
+        self.planned += 1
+        if self.block is not None and world.names[world.block(*self.block)] != self.kind:
+            self.mined += 1
+            self.block = None
+        if self.block is not None and self.age > PATIENCE:
+            self.avoid[self.block] = 3 * PATIENCE
+            self.block = None
+        cube = None
+        if self.block is None or self.planned > REPLAN:
+            cube, air = world.cube(*centre, SIGHT), world.air()
+            self._choose(world, cube, air, pos, eye, centre)
+        if self.block is None:
+            return None
+        middle = np.array(self.block) + 0.5
+        if np.linalg.norm(middle - eye) <= REACH:
+            if cube is None:
+                cube, air = world.cube(*centre, SIGHT), world.air()
+            if _in_sight(cube, air, eye, centre, self.block, SIGHT):
+                return Goal(BREAK, tuple(middle.tolist()), self.block, self.kind)
+        if not self.way:
+            return Goal(GO, tuple(middle.tolist()))  # no way known: head for it and let a new plan sort it out
+        self.progress, point = carrot(self.way, pos, self.progress, CARROT)
+        return Goal(GO, tuple(point.tolist()))
 
-    def _nearest(self, world, cube, air, eye, centre) -> list[tuple[int, int, int]]:
+    def _choose(self, world: World, cube, air, pos, eye, centre) -> None:
+        """Keeps the current block if there is still a way to it, else the nearest one there is a way to."""
+        ground = Ground(cube, air)
+        start = self._feet(ground, pos, centre)
+        wanted = self._nearest(world, cube, air, eye, centre)
+        if self.block in wanted:
+            wanted.remove(self.block)
+            wanted.insert(0, self.block)
+        for block in wanted:
+            way = self._way(ground, cube, air, start, block, centre)
+            if way is None:
+                continue
+            if block != self.block:
+                self.block, self.kind, self.age = block, world.names[world.block(*block)], 0
+            self.way, self.progress, self.planned = way, 0, 0
+            return
+        self.block, self.way = None, []
+
+    def _way(self, ground: Ground, cube, air, start, block, centre) -> list[np.ndarray] | None:
+        """Feet positions from `start` to the nearest place the block can be mined from; None if there is none."""
+        local = np.array(block)[[1, 2, 0]] - centre[[1, 2, 0]] + SIGHT  # (y, z, x) in the cube
+        low, high = np.maximum(local - 5, 1), np.minimum(local + 6, len(cube) - 1)
+        spots = np.zeros(cube.shape, dtype=bool)
+        for y, z, x in np.argwhere(ground.stand[low[0] : high[0], low[1] : high[1], low[2] : high[2]]) + low:
+            eye = np.array([x, y, z]) - SIGHT + centre + (0.5, geo.EYE, 0.5)
+            if np.linalg.norm(np.array(block) + 0.5 - eye) <= REACH - 0.5:
+                spots[y, z, x] = _in_sight(cube, air, eye, centre, block, SIGHT)
+        if start is None or not spots.any():
+            return None
+        cells = ground.path(start, spots)
+        if not cells:
+            return None
+        return [np.array([x, y, z]) - SIGHT + centre + (0.5, 0.0, 0.5) for y, z, x in cells]
+
+    @staticmethod
+    def _feet(ground: Ground, pos, centre) -> tuple[int, int, int] | None:
+        """The cell the player stands in, or the one under them while they are in the air."""
+        for down in range(4):
+            cell = (SIGHT - down, SIGHT, SIGHT)
+            if ground.stand[cell]:
+                return cell
+        return None
+
+    def _nearest(self, world: World, cube, air, eye, centre) -> list[tuple[int, int, int]]:
         """Wanted blocks with an open side, nearest first; the cube's outer layer has no known neighbours."""
         ids = [world.id_of(name) for name in self.kinds]
-        inner = cube[1:-1, 1:-1, 1:-1]
-        found = np.argwhere(np.isin(inner, ids)) + 1  # (y, z, x) in the cube
+        found = np.argwhere(np.isin(cube[1:-1, 1:-1, 1:-1], ids)) + 1  # (y, z, x) in the cube
         if not len(found):
             return []
         open_air = air[cube]
         exposed = np.zeros(len(found), dtype=bool)
         for dy, dz, dx in NEIGHBOURS:
             exposed |= open_air[found[:, 0] + dy, found[:, 1] + dz, found[:, 2] + dx]
-        where = found[exposed][:, [2, 0, 1]] - RADIUS + centre  # (y, z, x) -> (x, y, z)
-        order = np.argsort(np.linalg.norm(where + 0.5 - eye, axis=1))[:CANDIDATES]
-        return [tuple(int(v) for v in where[i]) for i in order]
+        where = found[exposed][:, [2, 0, 1]] - SIGHT + centre  # (y, z, x) -> (x, y, z)
+        order = np.argsort(np.linalg.norm(where + 0.5 - eye, axis=1))
+        blocks = [tuple(int(v) for v in where[i]) for i in order]
+        return [block for block in blocks if block not in self.avoid][:CANDIDATES]
 
 
 class Live:
     """One connection's worth of play: the world so far, the policy's memory, the current goal."""
 
     def __init__(self, policy: Policy, vocab: dict, kinds: tuple[str, ...], entity_range: float,
-                 temperature: float = 0.7, seed: int | None = None) -> None:  # fmt: skip
-        self.policy, self.vocab, self.temperature = policy, vocab, temperature
+                 decode: Decode = Decode(), seed: int | None = None) -> None:  # fmt: skip  # noqa: B008
+        self.policy, self.vocab, self.decode = policy, vocab, decode
         self.extractor = Extractor(entity_range)
-        self.picker = Picker(kinds)
+        self.sequencer = Sequencer(kinds)
+        self.held = dict.fromkeys(KEYS, False)
         self.memory: torch.Tensor | None = None
         self.rng = torch.Generator()
         if seed is not None:
@@ -112,27 +185,38 @@ class Live:
         self.ticks += 1
         if "p" not in tick or extractor.state.screen:
             return IDLE
-        goal = self.picker.pick(extractor.world, tick)
+        goal = self.sequencer.goal(extractor.world, tick)
         row = extractor.observe(tick, goal)
         logits, self.memory = self.policy(self._tensors(row), self.memory)
         if self.ticks <= WARM_UP:
             return IDLE | {"slot": tick.get("slot", 0)}
         first = {name: values[0, 0, 0] for name, values in logits.items()}
         return {
-            "keys": [key for key, logit in zip(KEYS, first["keys"].tolist(), strict=True) if logit > 0],
+            "keys": self._keys(first["keys"]),
             "slot": int(first["slot"].argmax()),
             "yaw": self._turn(first["yaw"], YAW_MAX),
             "pitch": self._turn(first["pitch"], PITCH_MAX),
-            "goal": list(goal.pos) if goal else None,
+            "goal": [goal.command, *(round(v, 2) for v in goal.point)] if goal else None,
         }
 
+    def _keys(self, logits: torch.Tensor) -> list[str]:
+        if self.decode.keys == "threshold":
+            return [key for key, logit in zip(KEYS, logits.tolist(), strict=True) if logit > 0]
+        # sharpened so a key held with p=0.9 is not let go one tick in ten, while a jump the policy
+        # gives p=0.3 for several ticks running still gets pressed on one of them
+        chance = torch.sigmoid(logits * self.decode.sharpen)
+        down = torch.rand(len(KEYS), generator=self.rng) < chance
+        return [key for key, is_down in zip(KEYS, down.tolist(), strict=True) if is_down]
+
     def _turn(self, logits: torch.Tensor, limit: float) -> float:
-        """A bin drawn from what the policy predicts; the mean of two ways to turn would be neither."""
-        if self.temperature <= 0:
-            index = int(logits.argmax())
-        else:
-            index = int(torch.multinomial(torch.softmax(logits / self.temperature, -1), 1, generator=self.rng))
-        return round(float(bin_centres(limit)[index]), 3)
+        centres = torch.from_numpy(bin_centres(limit)).float()
+        if self.decode.camera == "mean":
+            return round(float(torch.softmax(logits, -1) @ centres), 3)
+        if self.decode.camera == "mode" or self.decode.temperature <= 0:
+            return round(float(centres[logits.argmax()]), 3)
+        # a bin drawn from what the policy predicts: the mean of two ways to turn would be neither
+        index = torch.multinomial(torch.softmax(logits / self.decode.temperature, -1), 1, generator=self.rng)
+        return round(float(centres[index]), 3)
 
     def _tensors(self, row: dict) -> dict[str, torch.Tensor]:
         names, items = self.extractor.world.names, self.extractor.items
@@ -164,8 +248,8 @@ def load_policy(checkpoint: Path) -> tuple[Policy, dict]:
     return policy, saved["vocab"]
 
 
-def serve(checkpoint: Path, kinds: list[str], port: int = PORT, temperature: float = 0.7,
-          ready=None) -> None:  # fmt: skip
+def serve(checkpoint: Path, kinds: list[str], port: int = PORT, decode: Decode = Decode(),
+          ready=None) -> None:  # fmt: skip  # noqa: B008
     """Answers one game at a time on 127.0.0.1; each connection starts from an empty world."""
     torch.set_num_threads(2)
     policy, vocab = load_policy(checkpoint)
@@ -178,12 +262,12 @@ def serve(checkpoint: Path, kinds: list[str], port: int = PORT, temperature: flo
             connection, _ = server.accept()
             connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             with connection, connection.makefile("rwb") as stream:
-                _play(stream, policy, vocab, wanted, temperature)
+                _play(stream, policy, vocab, wanted, decode)
 
 
-def _play(stream, policy: Policy, vocab: dict, wanted: tuple[str, ...], temperature: float) -> None:
+def _play(stream, policy: Policy, vocab: dict, wanted: tuple[str, ...], decode: Decode) -> None:
     hello = json.loads(stream.readline() or "{}")
-    live = Live(policy, vocab, wanted, float(hello.get("entityRadius", 24.0)), temperature)
+    live = Live(policy, vocab, wanted, float(hello.get("entityRadius", 24.0)), decode)
     print(f"game connected: {hello}", flush=True)
     spent, slowest = 0.0, 0.0
     try:
@@ -195,8 +279,9 @@ def _play(stream, policy: Policy, vocab: dict, wanted: tuple[str, ...], temperat
             took = time.perf_counter() - started
             spent, slowest = spent + took, max(slowest, took)
             if live.ticks % 200 == 0:
-                print(f"tick {live.ticks}  {spent / 200 * 1000:.1f} ms a tick, slowest {slowest * 1000:.0f} ms  "
-                      f"goal {reply.get('goal')}  keys {reply['keys']}", flush=True)  # fmt: skip
+                pace = f"{spent / 200 * 1000:.1f} ms a tick, slowest {slowest * 1000:.0f} ms"
+                print(f"tick {live.ticks}  {pace}  mined {live.sequencer.mined}  goal {reply.get('goal')}  "
+                      f"keys {reply['keys']}", flush=True)  # fmt: skip
                 spent, slowest = 0.0, 0.0
     except (ConnectionError, json.JSONDecodeError) as error:
         print(f"connection lost: {error}", flush=True)

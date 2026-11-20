@@ -46,10 +46,11 @@ def main() -> None:
                 continue
             print(extract(session, out), flush=True)
     elif args.command == "serve":
+        from .live import Decode
         from .live import serve as play
 
         checkpoint = args.run / "policy.pt" if args.run.is_dir() else args.run
-        play(checkpoint, args.kind, args.port, args.temperature)
+        play(checkpoint, args.kind, args.port, Decode(temperature=args.temperature))
     else:
         from .model import Config
         from .train import Run

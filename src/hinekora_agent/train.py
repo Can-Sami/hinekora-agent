@@ -12,6 +12,7 @@ from torch.nn import functional as fn
 from .actions import PITCH_MAX, YAW_MAX, bin_centres, from_bin
 from .dataset import Windows, build_vocab, load_session, windows
 from .features import OBSERVATION
+from .labels import BREAK, GO
 from .model import Config, Policy
 
 WEIGHTS = {"keys": 1.0, "slot": 0.5, "yaw": 1.0, "pitch": 1.0}
@@ -26,7 +27,6 @@ class Run:
     length: int = 128
     stride: int = 64
     lr: float = 3e-4
-    goal_dropout: float = 0.3  # share of sequences trained with the goal's position hidden
     eval_every: int = 0  # steps between held-out checks; the best one is the checkpoint kept
     overfit: int = 0  # train and test on this many windows: proves the wiring, nothing else
     device: str = "auto"
@@ -51,12 +51,6 @@ def losses(logits: dict[str, torch.Tensor], batch: dict[str, torch.Tensor]) -> d
         "yaw": fn.cross_entropy(logits["yaw"][cam], batch["yaw"][cam]),
         "pitch": fn.cross_entropy(logits["pitch"][cam], batch["pitch"][cam]),
     }
-
-
-def hide_goal_position(batch: dict[str, torch.Tensor], share: float, rng: torch.Generator) -> None:
-    """For some sequences only the goal's kind is left, so the policy also learns to find one."""
-    hidden = torch.rand(batch["goal"].shape[0], generator=rng) < share
-    batch["goal"][hidden, :, 1:] = 0.0
 
 
 TURN = 2.0  # degrees a tick; above this the player is turning, not holding aim
@@ -85,6 +79,7 @@ def evaluate(policy: Policy, data: Windows, device: torch.device, batch: int = 1
             "keys_before": (raw["prev_keys"] > 0.5).numpy()[mask],
             "slot": first["slot"].argmax(-1).numpy()[mask], "slot_true": raw["slot"][:, :, 0].numpy()[mask],
             "slot_before": raw["prev_slot"].numpy()[mask],
+            "command": raw["goal_type"].numpy()[mask], "command_cam": raw["goal_type"].numpy()[cam],
         }  # fmt: skip
         for name, limit in (("yaw", YAW_MAX), ("pitch", PITCH_MAX)):
             centres = torch.from_numpy(bin_centres(limit)).float()
@@ -102,7 +97,16 @@ def evaluate(policy: Policy, data: Windows, device: torch.device, batch: int = 1
     turning = np.abs(c["yaw_true"]) > TURN
     tilting = np.abs(c["pitch_true"]) > TURN
     share = lambda ok, where: float(ok[where].mean()) if where.any() else 0.0  # noqa: E731
-    return {
+    by_command = {}
+    for name, code in (("go", GO), ("break", BREAK)):  # the same numbers per command: one can hide the other
+        ticks, cam_ticks = c["command"] == code, c["command_cam"] == code
+        by_command |= {
+            f"{name}_key_change_acc": share(c["keys"] == c["keys_true"], key_changed & ticks[:, None]),
+            f"{name}_turn_direction_acc": share(np.sign(c["yaw"]) == np.sign(c["yaw_true"]), turning & cam_ticks),
+            f"{name}_tilt_direction_acc": share(np.sign(c["pitch"]) == np.sign(c["pitch_true"]), tilting & cam_ticks),
+            f"{name}_ticks": float(ticks.sum()),
+        }
+    return by_command | {
         "loss": loss / max(batches, 1),
         "key_f1": float(f1[pressed].mean()) if pressed.any() else 0.0,
         "key_change_acc": share(c["keys"] == c["keys_true"], key_changed),
@@ -159,7 +163,6 @@ def train(run: Run, config: Config = Config()) -> dict[str, float]:  # noqa: B00
     step, started, result, best = 0, time.time(), {}, float("inf")
     while step < run.steps:
         for raw in loader:
-            hide_goal_position(raw, 0.0 if run.overfit else run.goal_dropout, rng)
             item = {k: v.to(device) for k, v in raw.items()}
             parts = losses(policy(item)[0], item)
             loss = sum(WEIGHTS[k] * v for k, v in parts.items())

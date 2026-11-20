@@ -1,9 +1,10 @@
+import base64
 import json
 import socket
 import threading
 
-from hinekora_agent import features
-from hinekora_agent.live import Live, Picker, block_names, load_policy, serve
+from hinekora_agent import features, labels
+from hinekora_agent.live import Decode, Live, Sequencer, block_names, load_policy, serve
 from hinekora_agent.session import read_ticks
 from hinekora_agent.train import Run, train
 from hinekora_agent.world import World
@@ -17,18 +18,38 @@ def _checkpoint(session, tmp_path):
     return tmp_path / "run" / "policy.pt"
 
 
-def test_picker_goes_for_the_wanted_block_in_view_until_it_is_gone():
+def _far_chunk() -> dict:
+    """The conftest floor, with the ore moved to the far end of the chunk and a wall between."""
+    cells = bytearray(4096)
+    for i in range(256):
+        cells[i] = 1
+    for y in (1, 2, 3):
+        for x in range(0, 14):
+            cells[y * 256 + 8 * 16 + x] = 1  # a wall at z=8 with a gap at x=14, 15
+    cells[256 + 13 * 16 + 2] = 2  # the ore at (2, 65, 13)
+    palette = ["minecraft:air", "minecraft:stone", "minecraft:infested_cobblestone"]
+    section = {"y": 4, "pal": palette, "w": 1, "idx": base64.b64encode(bytes(cells)).decode()}
+    return {"k": "chunk", "x": 0, "z": 0, "s": [section, {"y": 3, "pal": ["minecraft:stone"]}]}
+
+
+def test_sequencer_breaks_what_is_in_reach_and_walks_round_a_wall_to_what_is_not():
     world = World()
     world.put_chunk(_chunk())
-    picker = Picker(block_names(["tungsten"]))
-    first = picker.pick(world, _tick(0))
-    assert first.pos == ORE and first.kind == "minecraft:infested_cobblestone" and picker.seen
-    assert picker.pick(world, _tick(1)) is first  # the same goal, not a new one each tick
+    sequencer = Sequencer(block_names(["tungsten"]))
+    goal = sequencer.goal(world, _tick(0))
+    assert goal.command == labels.BREAK and goal.block == ORE and goal.kind == "minecraft:infested_cobblestone"
     world.set_block(*ORE, "minecraft:bedrock")
-    assert picker.pick(world, _tick(2)) is None
-    assert Picker(("minecraft:diamond_ore",)).pick(world, _tick(0)) is None
-    gems = block_names(["gemstone"])
-    assert len(gems) == 32 and "minecraft:light_blue_stained_glass_pane" in gems
+    assert sequencer.goal(world, _tick(1)) is None and sequencer.mined == 1
+    assert Sequencer(("minecraft:diamond_ore",)).goal(world, _tick(0)) is None
+
+    world = World()
+    world.put_chunk(_far_chunk())
+    sequencer = Sequencer(block_names(["tungsten"]))
+    goal = sequencer.goal(world, _tick(0, p=[2.5, 65.0, 2.5]))
+    assert goal.command == labels.GO and len(sequencer.way) > 12  # further than the 11 blocks straight there
+    assert any(point[0] > 14 for point in sequencer.way)  # through the gap
+    near = sequencer.goal(world, _tick(1, p=[2.5, 65.0, 10.5]))
+    assert near.command == labels.BREAK and near.block == (2, 65, 13)
 
 
 def test_live_answers_every_tick_and_waits_for_the_world_first(session, tmp_path):
@@ -36,7 +57,7 @@ def test_live_answers_every_tick_and_waits_for_the_world_first(session, tmp_path
     live = Live(policy, vocab, block_names(["tungsten"]), 24.0, seed=0)
     replies = [live.step(tick) for tick in read_ticks(session)]
     assert all(reply["keys"] == [] and reply["yaw"] == 0.0 for reply in replies[:20])
-    assert replies[25]["goal"] == list(ORE) and replies[40]["goal"] is None  # mined at tick 30
+    assert replies[25]["goal"] == [labels.BREAK, 0.5, 65.5, 3.5] and replies[40]["goal"] is None  # mined at 30
     assert all(abs(r["yaw"]) <= 60 and abs(r["pitch"]) <= 30 and 0 <= r["slot"] < 9 for r in replies[20:])
     assert live.step({"t": 99, "ev": []})["keys"] == []  # no player: nothing is pressed
 
@@ -47,7 +68,8 @@ def test_served_over_a_socket(session, tmp_path):
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     up = threading.Event()
-    threading.Thread(target=serve, args=(checkpoint, ["tungsten"], port, 0.0, up.set), daemon=True).start()
+    args = (checkpoint, ["tungsten"], port, Decode(camera="mode"), up.set)
+    threading.Thread(target=serve, args=args, daemon=True).start()
     assert up.wait(10)
     with socket.create_connection(("127.0.0.1", port)) as game, game.makefile("rwb") as stream:
         stream.write(b'{"hello": 1, "entityRadius": 12.0}\n')
@@ -55,4 +77,4 @@ def test_served_over_a_socket(session, tmp_path):
             stream.write(json.dumps(tick).encode() + b"\n")
             stream.flush()
             reply = json.loads(stream.readline())
-        assert set(reply) == {"keys", "slot", "yaw", "pitch", "goal"} and reply["goal"] == list(ORE)
+        assert set(reply) == {"keys", "slot", "yaw", "pitch", "goal"} and reply["goal"][0] == labels.BREAK

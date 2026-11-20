@@ -15,11 +15,11 @@ import numpy as np
 
 from . import geometry as geo
 from .actions import KEYS
-from .labels import Break, find_breaks
+from .labels import BREAK, Goal, find_breaks, find_goals, slim
 from .session import load_meta, read_ticks
 from .world import World
 
-VERSION = 2  # 2: blocks of interest had their height and z offsets swapped
+VERSION = 3  # 3: a GO or BREAK command every tick instead of only the next mined block
 RADIUS = 16  # the cube everything below is read from
 GRID_Y = (-4, 7)  # rows from the feet block: 4 below to 6 above
 GRID_HALF = 7
@@ -29,8 +29,6 @@ RAY_STEPS = np.arange(0.25, RADIUS + 0.01, 0.25)
 BOI_RADIUS = 8
 BOI_MAX = 24
 ENT_MAX = 16
-GOAL_HORIZON = 400  # ticks: a break further ahead than 20 s is not yet what the player is doing
-NO_GOAL, GOAL_BREAK = 0, 1
 
 SELF_DIM, LOOK_DIM, GOAL_DIM, BOI_DIM, ENT_DIM = 22, 5, 9, 5, 8
 
@@ -76,7 +74,6 @@ class Extractor:
         self.state = _State(previous_ents={}, stages={})
         self.rows: dict[str, list] = {}
         self.block_counts: dict[int, int] = {}
-        self._goal_seen: int | None = None  # tick of the break whose block has been in view
 
     def _item(self, item: dict | None) -> int:
         return self.items.setdefault(item_key(item), len(self.items))
@@ -116,7 +113,7 @@ class Extractor:
                 moved = True
         return moved
 
-    def add(self, tick: dict, goal: Break | None) -> None:
+    def add(self, tick: dict, goal: Goal | None) -> None:
         moved = self.apply(tick)
         state = self.state
         row: dict[str, object] = {
@@ -132,7 +129,7 @@ class Extractor:
         for key, value in row.items():
             self.rows.setdefault(key, []).append(value)
 
-    def observe(self, tick: dict, goal: Break | None) -> dict[str, object]:
+    def observe(self, tick: dict, goal: Goal | None) -> dict[str, object]:
         """What the player could know after this tick; `apply` must have seen the tick first."""
         state, world = self.state, self.world
         pos = np.array(tick["p"], dtype=np.float64)
@@ -156,37 +153,31 @@ class Extractor:
         own = np.concatenate([velocity, [pitch / 90.0, np.sin(turn), np.cos(turn)], flags, [state.hp], slot])
 
         ray_dist, ray_kind = _rays(cube, air, eye, centre, yaw, pitch)
-        goal_row, goal_kind = self._goal(tick, goal, cube, air, eye, centre, yaw, pitch)
+        goal_row, goal_kind = self._goal(goal, pos, eye, yaw, pitch)
         boi, boi_mask = _blocks_of_interest(cube, air, goal_kind, eye, centre, yaw)
         ents, ent_mask = self._entities(eye, yaw)
         look, look_kind = self._look(tick, goal)
         return {
             "self": own.astype(np.float32), "hotbar": state.hotbar, "grid": grid,
             "ray_dist": ray_dist, "ray_kind": ray_kind, "goal": goal_row, "goal_kind": goal_kind,
-            "goal_type": GOAL_BREAK if goal else NO_GOAL, "boi": boi, "boi_mask": boi_mask,
+            "goal_type": goal.command if goal else 0, "boi": boi, "boi_mask": boi_mask,
             "ents": ents, "ent_mask": ent_mask, "look": look, "look_kind": look_kind,
         }  # fmt: skip
 
-    def _goal(self, tick, goal, cube, air, eye, centre, yaw, pitch) -> tuple[np.ndarray, int]:
+    def _goal(self, goal: Goal | None, pos, eye, yaw: float, pitch: float) -> tuple[np.ndarray, int]:
+        """Where the goal is from the player: from the eye to a block, from the feet to a place."""
         row = np.zeros(GOAL_DIM, dtype=np.float32)
         if goal is None:
             return row, 0
-        row[0] = 1.0
-        target = np.array(goal.pos) + 0.5
-        # the position is only given once the block has been in view: before that the player
-        # was searching, and a policy told where to go would learn to walk through walls
-        if self._goal_seen != goal.tick and _in_sight(cube, air, eye, centre, goal.pos):
-            self._goal_seen = goal.tick
-        if self._goal_seen == goal.tick:
-            ego = geo.to_ego(target - eye, yaw)
-            distance = float(np.linalg.norm(ego))
-            bearing = np.arctan2(ego[0], ego[2])
-            rise = -np.degrees(np.arctan2(ego[1], np.hypot(ego[0], ego[2])))
-            row[1:] = [1.0, *np.clip(ego / 16.0, -2.0, 2.0), np.log1p(distance) / 4.0,
-                       np.sin(bearing), np.cos(bearing), (rise - pitch) / 90.0]  # fmt: skip
-        return row, self.world.id_of(goal.kind)
+        ego = geo.to_ego(np.array(goal.point) - (eye if goal.command == BREAK else pos), yaw)
+        distance = float(np.linalg.norm(ego))
+        bearing = np.arctan2(ego[0], ego[2])
+        rise = -np.degrees(np.arctan2(ego[1], np.hypot(ego[0], ego[2])))
+        row[:] = [1.0, 1.0, *np.clip(ego / 16.0, -2.0, 2.0), np.log1p(distance) / 4.0,
+                  np.sin(bearing), np.cos(bearing), (rise - pitch) / 90.0]  # fmt: skip
+        return row, self.world.id_of(goal.kind) if goal.kind else 0
 
-    def _look(self, tick: dict, goal: Break | None) -> tuple[np.ndarray, int]:
+    def _look(self, tick: dict, goal: Goal | None) -> tuple[np.ndarray, int]:
         look = tick.get("look")
         row = np.zeros(LOOK_DIM, dtype=np.float32)
         if not look:
@@ -196,7 +187,7 @@ class Extractor:
             return row, 0
         pos = tuple(look["b"])
         stage = self.state.stages.get(pos, -1)
-        row[:] = [1.0, 0.0, min(look.get("d", 0.0), 8.0) / 5.0, bool(goal and goal.pos == pos), (stage + 1) / 10.0]
+        row[:] = [1.0, 0.0, min(look.get("d", 0.0), 8.0) / 5.0, bool(goal and goal.block == pos), (stage + 1) / 10.0]
         return row, self.world.id_of(look["id"])
 
     def _entities(self, eye: np.ndarray, yaw: float) -> tuple[np.ndarray, np.ndarray]:
@@ -238,17 +229,17 @@ def _rays(cube, air, eye, centre, yaw, pitch) -> tuple[np.ndarray, np.ndarray]:
     return distance.astype(np.float32), kind.astype(np.uint16)
 
 
-def _in_sight(cube, air, eye, centre, target: tuple[int, int, int]) -> bool:
-    """Nothing solid between the eye and the block (its own cells aside)."""
+def _in_sight(cube, air, eye, centre, target: tuple[int, int, int], radius: int = RADIUS) -> bool:
+    """Nothing solid between the eye and the block (its own cells aside). `cube` reaches `radius` each way."""
     offset = np.array(target) - centre
-    if np.abs(offset).max() > RADIUS:
+    if np.abs(offset).max() > radius:
         return False
     line = np.array(target) + 0.5 - eye
     length = float(np.linalg.norm(line))
     steps = np.arange(0.2, length, 0.2)
     cell = np.floor(eye + line / max(length, 1e-6) * steps[:, None]).astype(int)
-    cell = cell[(cell != np.array(target)).any(1)] - centre + RADIUS
-    cell = cell[((cell >= 0) & (cell <= 2 * RADIUS)).all(1)]
+    cell = cell[(cell != np.array(target)).any(1)] - centre + radius
+    cell = cell[((cell >= 0) & (cell <= 2 * radius)).all(1)]
     return bool(air[cube[cell[:, 1], cell[:, 2], cell[:, 0]]].all())
 
 
@@ -294,16 +285,13 @@ OBSERVATION = tuple(SHAPES)
 def extract(session: Path, out: Path) -> dict:
     """Writes features.npz and names.json for one session into `out`; returns a short summary."""
     meta = load_meta(session)
-    breaks = find_breaks(read_ticks(session))
+    kept = slim(read_ticks(session))
+    breaks = find_breaks(kept)
+    goals = find_goals(kept, breaks)
+    del kept
     extractor = Extractor(float(meta.get("sampling", {}).get("entityRadius", 24.0)))
-    upcoming = 0
     for index, tick in enumerate(read_ticks(session)):
-        while upcoming < len(breaks) and breaks[upcoming].tick <= index:
-            upcoming += 1
-        goal = breaks[upcoming] if upcoming < len(breaks) else None
-        if goal is not None and goal.tick - index > GOAL_HORIZON:
-            goal = None
-        extractor.add(tick, goal)
+        extractor.add(tick, goals[index] if index < len(goals) else None)
     arrays = _align(extractor.rows)
     out.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(out / "features.npz", **arrays)
@@ -314,7 +302,7 @@ def extract(session: Path, out: Path) -> dict:
     }  # fmt: skip
     (out / "names.json").write_text(json.dumps(names))
     return {"session": session.name, "rows": int(len(arrays["valid"])), "usable": int(arrays["valid"].sum()),
-            "breaks": len(breaks), "with_goal": int((arrays["goal_type"][arrays["valid"]] > 0).sum())}  # fmt: skip
+            "breaks": len(breaks), "breaking": int((arrays["goal_type"][arrays["valid"]] == BREAK).sum())}  # fmt: skip
 
 
 def _align(rows: dict[str, list]) -> dict[str, np.ndarray]:
