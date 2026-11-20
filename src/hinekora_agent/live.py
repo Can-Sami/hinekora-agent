@@ -24,7 +24,10 @@ from .world import World
 PORT = 25599
 WARM_UP = 20  # ticks before the first input: the chunks around the player arrive over the first few
 CANDIDATES = 12  # nearest wanted blocks checked for being in view
+COLOURS = ("white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan",
+           "purple", "blue", "brown", "green", "red", "black")  # fmt: skip
 ALIASES = {
+    "gemstone": tuple(f"minecraft:{c}_stained_glass{pane}" for c in COLOURS for pane in ("", "_pane")),
     "tungsten": ("minecraft:infested_cobblestone", "minecraft:clay"),
     "umber": ("minecraft:terracotta", "minecraft:brown_terracotta", "minecraft:smooth_red_sandstone"),
     "glacite": ("minecraft:packed_ice",),
