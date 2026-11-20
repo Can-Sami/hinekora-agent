@@ -45,6 +45,7 @@ def test_extract_pairs_each_state_with_the_next_input(session, tmp_path):
     goal = data["goal"][0]
     assert goal[1] == 1.0 and np.allclose(goal[2:5] * 16, [0.0, 65.5 - 66.62, 3.0], atol=1e-4)
     assert data["boi_mask"][0].sum() == 1 and data["boi"][0, 0, 4] == 1.0  # one ore, exposed
+    assert np.allclose(data["boi"][0, 0, :3] * 8, [0.0, 65.5 - 66.62, 3.0], atol=1e-4)  # where the goal is
     assert data["look"][10, 3] == 1.0  # looking at the goal block while digging
     assert names["items"][data["hotbar"][0, 0]] == "TITANIUM_DRILL_4"
 

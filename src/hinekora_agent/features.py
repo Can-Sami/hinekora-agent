@@ -19,7 +19,7 @@ from .labels import Break, find_breaks
 from .session import load_meta, read_ticks
 from .world import World
 
-VERSION = 1
+VERSION = 2  # 2: blocks of interest had their height and z offsets swapped
 RADIUS = 16  # the cube everything below is read from
 GRID_Y = (-4, 7)  # rows from the feet block: 4 below to 6 above
 GRID_HALF = 7
@@ -81,7 +81,7 @@ class Extractor:
     def _item(self, item: dict | None) -> int:
         return self.items.setdefault(item_key(item), len(self.items))
 
-    def _events(self, tick: dict) -> bool:
+    def apply(self, tick: dict) -> bool:
         """Applies the tick's events; True when the camera was moved by the server."""
         state, moved = self.state, False
         for event in tick.get("ev", ()):
@@ -117,7 +117,7 @@ class Extractor:
         return moved
 
     def add(self, tick: dict, goal: Break | None) -> None:
-        moved = self._events(tick)
+        moved = self.apply(tick)
         state = self.state
         row: dict[str, object] = {
             "episode": state.episode,
@@ -128,11 +128,12 @@ class Extractor:
             "slot": tick.get("slot", 0),
             "rot": tick.get("r", (0.0, 0.0)),
         }
-        row.update(self._observe(tick, goal) if "p" in tick else {})
+        row.update(self.observe(tick, goal) if "p" in tick else {})
         for key, value in row.items():
             self.rows.setdefault(key, []).append(value)
 
-    def _observe(self, tick: dict, goal: Break | None) -> dict[str, object]:
+    def observe(self, tick: dict, goal: Break | None) -> dict[str, object]:
+        """What the player could know after this tick; `apply` must have seen the tick first."""
         state, world = self.state, self.world
         pos = np.array(tick["p"], dtype=np.float64)
         yaw, pitch = tick["r"]
@@ -265,7 +266,7 @@ def _blocks_of_interest(cube, air, kind: int, eye, centre, yaw) -> tuple[np.ndar
     exposed = np.zeros(len(found), dtype=bool)
     for dy, dz, dx in NEIGHBOURS:
         exposed |= open_air[found[:, 0] + dy, found[:, 1] + dz, found[:, 2] + dx]
-    world = found[:, ::-1] - RADIUS + centre + 0.5
+    world = found[:, [2, 0, 1]] - RADIUS + centre + 0.5  # (y, z, x) -> (x, y, z)
     ego = geo.to_ego(world - eye, yaw)
     distance = np.linalg.norm(ego, axis=1)
     nearest = np.argsort(distance)[:BOI_MAX]
