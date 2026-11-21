@@ -50,3 +50,18 @@ def test_the_carrot_stays_a_fixed_distance_ahead_and_stops_at_the_end():
     progress, point = carrot(way, np.array([0.5, 3.0, 4.4]), 0, 6.0)
     assert progress == 4 and point[2] == 10.5
     assert carrot(way, np.array([0.5, 3.0, 17.0]), progress + 8, 6.0)[1][2] == 19.5
+
+
+def test_ways_to_several_blocks_share_one_flood_and_the_nearest_goal_wins():
+    ground = Ground(_room(), AIR)
+    floods = []
+    step = ground._step
+    ground._step = lambda frontier: floods.append(1) or step(frontier)
+    near, far, none = (np.zeros((9, 9, 9), dtype=bool) for _ in range(3))
+    near[3, 2, 4] = far[3, 6, 6] = True
+    assert ground.path((3, 2, 2), far)[-1] == (3, 6, 6)
+    spent = len(floods)
+    assert ground.path((3, 2, 2), near | far)[-1] == (3, 2, 4)
+    assert ground.path((3, 2, 2), none) == []
+    assert len(floods) == spent  # the later ways cost no new search
+    assert ground.path((3, 3, 2), near)[0] == (3, 3, 2) and len(floods) > spent  # another start is a new one

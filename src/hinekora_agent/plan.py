@@ -26,34 +26,47 @@ class Ground:
         for k in range(1, DROP + 2):
             above[k, : side - k - 1] = above[k - 1, : side - k - 1] & self.open[k + 1 :]
         self.above = above
+        self._flooded: tuple | None = None
+        self._steps = stand
 
     def _step(self, frontier: np.ndarray) -> np.ndarray:
         """Every cell one move away from a cell in `frontier`."""
         out = np.zeros_like(frontier)
         jump = frontier & self.above[1]
         for dz, dx in MOVES:
-            out |= np.roll(frontier, (dz, dx), (1, 2))
+            moved = np.roll(frontier, (dz, dx), (1, 2))
+            out |= moved
             out[1:] |= np.roll(jump, (dz, dx), (1, 2))[:-1]
             for k in range(1, DROP + 1):  # a drop of k: the column it falls through is open
-                out[:-k] |= np.roll(frontier, (dz, dx), (1, 2))[k:] & self.above[k][:-k]
+                out[:-k] |= moved[k:] & self.above[k][:-k]
         return out & self.stand
+
+    def _flood(self, start: tuple[int, int, int], limit: int) -> np.ndarray:
+        """Moves from `start` to every cell within `limit` moves, -1 where there is no way. Kept for the
+        next call: finding a way to each of several blocks is then one flood, not one each."""
+        if self._flooded != (start, limit):
+            steps = np.full(self.stand.shape, -1, dtype=np.int32)
+            steps[start] = 0
+            frontier = np.zeros_like(self.stand)
+            frontier[start] = True
+            for count in range(1, limit + 1):
+                frontier = self._step(frontier) & (steps < 0)
+                if not frontier.any():
+                    break
+                steps[frontier] = count
+            self._flooded, self._steps = (start, limit), steps
+        return self._steps
 
     def path(self, start: tuple[int, int, int], goals: np.ndarray, limit: int = 96) -> list[tuple[int, int, int]]:
         """Cells from `start` to the nearest True cell of `goals`, both ends included; empty if there is no way."""
-        if not self.stand[start] or not (goals & self.stand).any():
+        if not self.stand[start]:
             return []
-        steps = np.full(self.stand.shape, -1, dtype=np.int32)
-        steps[start] = 0
-        frontier = np.zeros_like(self.stand)
-        frontier[start] = True
-        count = 0
-        while not (frontier & goals).any():
-            count += 1
-            frontier = self._step(frontier) & (steps < 0)
-            if count > limit or not frontier.any():
-                return []
-            steps[frontier] = count
-        cell = tuple(int(v) for v in np.argwhere(frontier & goals)[0])
+        steps = self._flood(start, limit)
+        reached = np.argwhere(goals & (steps >= 0))
+        if not len(reached):
+            return []
+        cell = tuple(int(v) for v in reached[np.argmin(steps[tuple(reached.T)])])
+        count = int(steps[cell])
         way = [cell]
         while count:
             count -= 1
