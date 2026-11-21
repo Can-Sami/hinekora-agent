@@ -89,3 +89,17 @@ def test_a_ramp_of_snow_is_walked_up_and_a_whole_block_is_not():
     sim.world.set_block(8, 65, 6, "minecraft:stone_slab[type=bottom]")
     lines = [sim.tick({"keys": ["fwd"]}) for _ in range(20)]
     assert lines[-1]["p"][2] > 6.3  # half a block: up and over
+
+
+def test_the_crosshair_goes_past_a_pane_seen_edge_on():
+    pane = "minecraft:lime_stained_glass_pane"
+    sim = _sim()
+    sim.world.set_block(8, 66, 5, pane + "[east=false,north=true,south=true,west=false]")  # runs along z
+    sim.world.set_block(8, 66, 6, "minecraft:stone")
+    assert sim.tick({})["look"]["id"] == pane  # straight at its post
+    sim.player.pos[0] = 8.8
+    assert sim.tick({})["look"]["b"] == [8, 66, 6]  # beside the post, along the pane: it is not in the way
+    sim.world.set_block(8, 66, 5, pane + "[east=true,north=false,south=false,west=true]")  # across the view
+    assert sim.tick({})["look"]["id"] == pane
+    sim.world.set_block(8, 66, 5, "minecraft:air")
+    assert sim.world.pane(8, 66, 5) is None

@@ -93,7 +93,9 @@ guide and nothing to mine on the way, does it get there, and how fast.
 
 It is not the game: nobody else is there and no item but the Aspect of the Void
 does anything. Blocks stand as high as their shape says (a layer of snow, a
-lower slab; stairs as their lower step) and are whole cubes otherwise. It shows whether the policy gets to a block and mines it, which
+lower slab; stairs as their lower step) and are whole cubes otherwise, except to the
+crosshair: a pane is as thin as in the game, so aiming beside it hits what is behind it
+(on recorded ticks the simulated crosshair names the same block as the game 95% of the time). It shows whether the policy gets to a block and mines it, which
 offline accuracy cannot. What it cannot show is still only known from the game.
 
 ## Playing
