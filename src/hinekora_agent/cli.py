@@ -50,6 +50,9 @@ def main() -> None:
     sim.add_argument("--hold", type=float, default=0.8)
     sim.add_argument("--temperature", type=float, default=0.7)
     sim.add_argument("--keys", default="sticky", choices=("threshold", "sample", "sticky"))
+    sim.add_argument("--travel", type=float, default=0.0, metavar="BLOCKS",
+                     help="only get to the next block the player mined, from where it was at least this far away")
+    sim.add_argument("--no-warp", action="store_true", help="never ask for a teleport")
     sim.add_argument("--still", type=float, default=0.2)
     sim.add_argument("--switch", type=float, default=0.3)
     sim.add_argument("--sharpen", type=float, default=1.5)
@@ -79,7 +82,8 @@ def main() -> None:
                         keys=args.keys, sharpen=args.sharpen, still=args.still)  # fmt: skip
         results = []
         for session in find_sessions(args.recordings):
-            for result in rollouts(policy, vocab, find_starts(session, args.ticks, args.every), args.ticks, decode):
+            starts = find_starts(session, args.ticks, args.every, args.travel)
+            for result in rollouts(policy, vocab, starts, args.ticks, decode, warp=not args.no_warp):
                 results.append(result)
                 print(json.dumps(result), flush=True)
         print("mean " + json.dumps(mean(results)), flush=True)

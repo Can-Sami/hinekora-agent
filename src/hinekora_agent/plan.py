@@ -57,6 +57,10 @@ class Ground:
             self._flooded, self._steps = (start, limit), steps
         return self._steps
 
+    def reached(self, start: tuple[int, int, int], limit: int = 96) -> np.ndarray:
+        """Every cell [n, 3] there is a way to from `start`, itself included."""
+        return np.argwhere(self._flood(start, limit) >= 0)
+
     def path(self, start: tuple[int, int, int], goals: np.ndarray, limit: int = 96) -> list[tuple[int, int, int]]:
         """Cells from `start` to the nearest True cell of `goals`, both ends included; empty if there is no way."""
         if not self.stand[start]:

@@ -92,6 +92,7 @@ class Sequencer:
         self.mined = 0
         self.breaking = False  # BREAK has been given for this block; it stays BREAK while in reach
         self.astray = 0  # ticks of BREAK in a row with the crosshair somewhere else
+        self.destination: np.ndarray | None = None  # where to head when nothing to mine is in sight
         self.can_warp = False  # the teleport item is on the hotbar
         self.warp: tuple[float, float, float] | None = None  # where the teleport under way should land
         self.warping = 0  # ticks on it
@@ -117,8 +118,10 @@ class Sequencer:
         if self.planned >= (REPLAN if self.block is not None else RETRY):
             view = geo.direction(np.array(tick["r"][0]), np.array(tick["r"][1]))
             self._choose(world, world.cube(*centre, SIGHT), world.open(), pos, eye, centre, view)
+        if self.block is None and self.way:
+            return self._along(world, pos, eye, centre)  # nothing to mine in sight: on towards where there is
         if self.block is None:
-            return Goal(GO, tuple(pos.tolist()))  # nothing to mine in sight: stay put, as a player with no plan does
+            return Goal(GO, tuple(pos.tolist()))  # and nowhere to go: stay put, as a player with no plan does
         middle = np.array(self.block) + 0.5
         if np.linalg.norm(middle - eye) <= REACH:
             near = world.cube(*centre, NEAR)
@@ -128,6 +131,10 @@ class Sequencer:
         self.breaking = False
         if not self.way:
             return Goal(GO, tuple(middle.tolist()))  # no way known: head for it and let a new plan sort it out
+        return self._along(world, pos, eye, centre)
+
+    def _along(self, world: World, pos, eye, centre) -> Goal:
+        """The next thing to do on the way: walk to a point of it, or teleport further down it."""
         near, air = world.cube(*centre, NEAR + 2), world.open()
 
         def straight(point: np.ndarray) -> bool:  # feet and head both have an open line to where they would be
@@ -195,13 +202,26 @@ class Sequencer:
             if self.block is not None:  # the one already being walked to comes first
                 ahead = [self.block, *(block for block in ahead if block != self.block)]
             walks = ((block, self._way(ground, cube, air, start, block, centre)) for block in ahead)
-            found = next(((block, way) for block, way in walks if way is not None), (None, []))
+            found = next(((block, way) for block, way in walks if way is not None), None)
+            found = found or (None, self._toward(ground, start, centre))
         block, self.way = found
         if block != self.block:
             self.warp = None  # that teleport was on the way to the other one
         if block != self.block and block is not None:
             self.kind, self.age = world.names[world.block(*block)], 0
         self.block, self.progress, self.planned = block, 0, 0
+
+    def _toward(self, ground: Ground, start, centre) -> list[np.ndarray]:
+        """The way to the place nearest the destination that can be walked to from here; none without one, or there."""
+        if self.destination is None or start is None:
+            return []
+        cells = ground.reached(start)
+        where = cells[:, [2, 0, 1]] - SIGHT + centre + (0.5, 0.0, 0.5)
+        best = cells[np.argmin(np.linalg.norm(where - self.destination, axis=1))]
+        spot = np.zeros(ground.stand.shape, dtype=bool)
+        spot[tuple(best)] = True
+        way = ground.path(start, spot)
+        return [np.array([x, y, z]) - SIGHT + centre + (0.5, 0.0, 0.5) for y, z, x in way] if len(way) > 1 else []
 
     @staticmethod
     def _minable(cube, air, eye, centre, block) -> bool:
