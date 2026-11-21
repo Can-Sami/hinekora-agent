@@ -7,6 +7,7 @@ with a point a few blocks along that way, and BREAK once the block is within rea
 """
 
 import json
+import math
 import socket
 import time
 from dataclasses import dataclass
@@ -56,11 +57,13 @@ class Decode:
     """How the policy's probabilities become one action. The defaults are what did best in the simulator."""
 
     # "mean" of the predicted bins: a steady turn towards where the policy wants to look. "sample" draws a
-    # bin instead (jumpier, nearer to how the turns were recorded), "mode" takes the likeliest, "ensemble"
-    # averages what the last few ticks each predicted for this one
+    # bin instead (jumpier than the recordings: each tick's draw knows nothing of the last), "flow" draws
+    # with luck that changes slowly, "mode" takes the likeliest, "ensemble" averages what the last few
+    # ticks each predicted for this one
     camera: str = "mean"
     temperature: float = 0.7  # "sample" only
     ensemble: int = 3
+    hold: float = 0.8  # "flow" only: how much of the last tick's luck carries over, 0 is "sample"
     still: float = 0.2  # degrees: a "mean" or "ensemble" turn smaller than this is no turn at all
     # "sticky": a key that is up goes down by a draw from the sharpened probability, so a walk or a jump the
     # policy gives a small chance for several ticks does start; a key that is down stays down until the
@@ -211,6 +214,7 @@ class Live:
         self.plans: list[dict[str, torch.Tensor]] = []  # expected turns per tick ahead, newest first
         self.down = torch.zeros(len(KEYS), dtype=torch.bool)
         self.memory: torch.Tensor | None = None
+        self.luck: dict[str, float] = {}
         self.rng = torch.Generator()
         if seed is not None:
             self.rng.manual_seed(seed)
@@ -265,6 +269,15 @@ class Live:
             return self._steady(sum(said) / len(said))
         if self.decode.camera == "mean":
             return self._steady(float(torch.softmax(logits, -1) @ centres))
+        if self.decode.camera == "flow":
+            # a draw, but the luck behind it changes slowly: where the policy is unsure which way or how far, the
+            # turn keeps to one side for a few ticks, a flick, instead of shaking from tick to tick
+            fresh = float(torch.randn(1, generator=self.rng))
+            self.luck[name] = self.decode.hold * self.luck.get(name, fresh) + (1 - self.decode.hold**2) ** 0.5 * fresh
+            share = 0.5 * (1.0 + math.erf(self.luck[name] / 2**0.5))
+            reached = torch.cumsum(torch.softmax(logits / self.decode.temperature, -1), 0)
+            index = min(int(torch.searchsorted(reached, share)), len(centres) - 1)
+            return self._steady(float(centres[index]))
         if self.decode.camera == "mode" or self.decode.temperature <= 0:
             return round(float(centres[logits.argmax()]), 3)
         # a bin drawn from what the policy predicts: the mean of two ways to turn would be neither
