@@ -57,6 +57,10 @@ class Ground:
             self._flooded, self._steps = (start, limit), steps
         return self._steps
 
+    def reached(self, start: tuple[int, int, int], limit: int = 96) -> np.ndarray:
+        """Every cell [n, 3] there is a way to from `start`, itself included."""
+        return np.argwhere(self._flood(start, limit) >= 0)
+
     def path(self, start: tuple[int, int, int], goals: np.ndarray, limit: int = 96) -> list[tuple[int, int, int]]:
         """Cells from `start` to the nearest True cell of `goals`, both ends included; empty if there is no way."""
         if not self.stand[start]:
@@ -87,11 +91,17 @@ class Ground:
         raise AssertionError("a reached cell has no cell before it")
 
 
-def carrot(way: list[np.ndarray], pos: np.ndarray, progress: int, ahead: float) -> tuple[int, np.ndarray]:
-    """How far along `way` the walker is, and the first point further on that is `ahead` blocks from them."""
+def carrot(way: list[np.ndarray], pos: np.ndarray, progress: int, ahead: float, clear=None) -> tuple[int, np.ndarray]:
+    """How far along `way` the walker is, and the point further on to head for: the first one `ahead`
+    blocks from them, or with `clear(point)` given, the last one before that which it holds for. A walker
+    heads straight for the point, so one behind a corner walks them into the corner."""
     reach = min(progress + 12, len(way))
     progress += int(np.argmin([np.linalg.norm(point - pos) for point in way[progress:reach]]))
-    for point in way[progress:]:
-        if np.linalg.norm(point - pos) >= ahead:
-            return progress, point
-    return progress, way[-1]
+    best = way[min(progress + 1, len(way) - 1)]  # the next step, if nothing further on will do
+    for point in way[progress + 1 :]:
+        far = np.linalg.norm(point - pos) >= ahead
+        if clear is None or clear(point):
+            best = point
+        if far:
+            return progress, point if clear is None else best
+    return progress, way[-1] if clear is None else best

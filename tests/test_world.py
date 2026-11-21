@@ -37,3 +37,17 @@ def test_block_change_is_applied(session):
     assert world.names[world.block(3, 50, 3)] == "minecraft:glass"
     assert world.names[world.block(4, 50, 3)] == "minecraft:stone"
     assert world.air()[0] and not world.air()[world.block(*ORE)]
+
+
+def test_snow_keeps_its_layers_and_low_blocks_say_so():
+    from hinekora_agent.world import height, shaped
+
+    world = World()
+    thin, thick = world.id_of("minecraft:snow[layers=1]"), world.id_of("minecraft:snow[layers=7]")
+    slab = world.id_of("minecraft:stone_slab[type=bottom,waterlogged=false]")
+    stairs = world.id_of("minecraft:oak_stairs[facing=north,half=bottom,shape=straight]")
+    full = world.id_of("minecraft:stone_slab[type=double,waterlogged=false]")
+    assert len({thin, thick, slab, stairs, full}) == 5 and world.names[full] == "minecraft:stone_slab"
+    assert world.height()[[0, thin, thick, slab, stairs, full]].tolist() == [0.0, 0.0, 0.75, 0.5, 0.5, 1.0]
+    assert world.open()[[thin, thick, slab]].tolist() == [True, True, False]  # snow is seen and planned through
+    assert shaped("minecraft:glass_pane[east=true]") == "minecraft:glass_pane" and height("minecraft:red_carpet") == 0

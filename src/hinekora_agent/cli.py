@@ -25,8 +25,13 @@ def main() -> None:
     train.add_argument("--lr", type=float, default=3e-4)
     train.add_argument("--change-weight", type=float, default=4.0, help="weight of ticks where a key changes")
     train.add_argument("--keep-all", action="store_true", help="also keep a checkpoint from every check")
+    train.add_argument("--free", action="store_true",
+                       help="no teleport command: the policy is told where the walk is heading and chooses")
+    train.add_argument("--shaped-blocks", action="store_true",
+                       help="a vocabulary entry per shape of a block (snow layers, lower slabs), not one per id")
     train.add_argument("--blind", action="store_true", help="hide the player's own velocity, sprint and sneak")
     train.add_argument("--overfit", type=int, default=0, metavar="WINDOWS")
+    train.add_argument("--seed", type=int, default=0)
     train.add_argument("--device", default="auto")
     train.add_argument("--threads", type=int, default=4)
 
@@ -50,7 +55,11 @@ def main() -> None:
     sim.add_argument("--hold", type=float, default=0.8)
     sim.add_argument("--temperature", type=float, default=0.7)
     sim.add_argument("--keys", default="sticky", choices=("threshold", "sample", "sticky"))
+    sim.add_argument("--travel", type=float, default=0.0, metavar="BLOCKS",
+                     help="only get to the next block the player mined, from where it was at least this far away")
+    sim.add_argument("--no-warp", action="store_true", help="never ask for a teleport")
     sim.add_argument("--still", type=float, default=0.2)
+    sim.add_argument("--switch", type=float, default=0.3)
     sim.add_argument("--sharpen", type=float, default=1.5)
     sim.add_argument("--out", type=Path, help="write every rollout as a JSON line here")
 
@@ -74,11 +83,12 @@ def main() -> None:
 
         checkpoint = args.run / "policy.pt" if args.run.is_dir() else args.run
         policy, vocab = load_policy(checkpoint)
-        decode = Decode(args.camera, temperature=args.temperature, hold=args.hold, keys=args.keys, sharpen=args.sharpen,
-                        still=args.still)
+        decode = Decode(args.camera, temperature=args.temperature, hold=args.hold, switch=args.switch,
+                        keys=args.keys, sharpen=args.sharpen, still=args.still)  # fmt: skip
         results = []
         for session in find_sessions(args.recordings):
-            for result in rollouts(policy, vocab, find_starts(session, args.ticks, args.every), args.ticks, decode):
+            starts = find_starts(session, args.ticks, args.every, args.travel)
+            for result in rollouts(policy, vocab, starts, args.ticks, decode, warp=not args.no_warp):
                 results.append(result)
                 print(json.dumps(result), flush=True)
         print("mean " + json.dumps(mean(results)), flush=True)
@@ -98,5 +108,6 @@ def main() -> None:
 
         run = Run(args.features, args.out, steps=args.steps, batch=args.batch, overfit=args.overfit,
                   eval_every=args.eval_every, lr=args.lr, change_weight=args.change_weight, blind=args.blind,
-                  keep_all=args.keep_all, device=args.device, threads=args.threads)  # fmt: skip
-        fit(run, Config(hidden=args.hidden))
+                  free=args.free, shaped=args.shaped_blocks, seed=args.seed, keep_all=args.keep_all, device=args.device,
+                  threads=args.threads)  # fmt: skip
+        fit(run, Config(hidden=args.hidden, far=True))

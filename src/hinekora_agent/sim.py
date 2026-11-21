@@ -19,7 +19,7 @@ import numpy as np
 from . import geometry as geo
 from .dataset import MINUTE, VAL_EVERY
 from .features import Extractor
-from .labels import find_breaks, slim
+from .labels import WARP_ITEM, find_breaks, slim
 from .live import ALIASES, WARM_UP, Decode, Live
 from .model import Policy
 from .session import load_meta, read_ticks
@@ -29,7 +29,12 @@ HALF, HEIGHT = 0.3, 1.8
 GRAVITY, DRAG = 0.08, 0.98
 SLIP = 0.6 * 0.91  # what is left of the speed after a tick on the ground
 REACH = 4.5
+STEP = 0.6  # blocks a walker goes up without jumping
+WARP_RANGE = 10.0  # blocks the Aspect of the Void carries, about what the recordings show
+WARP_LAG = 3  # ticks before the server answers the click, as in the recordings
 GONE = "minecraft:bedrock"  # what Hypixel leaves where an ore was
+TRAVEL_MAX = 80.0  # blocks: further than this the player did not get there on foot
+AHEAD = 12.0  # blocks ahead on the route that the destination is kept, as the guide's next point is
 LEAD = 20  # real ticks the policy watches before it takes over
 
 
@@ -45,21 +50,34 @@ class Player:
 
 class Sim:
     def __init__(self, world: World, player: Player, breakable: tuple[str, ...], speed: float = 0.1,
-                 break_ticks: int = 15) -> None:  # fmt: skip
+                 break_ticks: int = 15, warp_slot: int = -1) -> None:  # fmt: skip
         self.world, self.player, self.breakable = world, player, set(breakable)
+        self.warp_slot = warp_slot  # the hotbar slot of the teleport item, -1 without one
+        self.warp_at = -1
+        self.use_down = False
+        self.warped = 0
         self.speed, self.break_ticks = speed, break_ticks
         self.digging: tuple[int, int, int] | None = None
         self.hits = 0
         self.broken = 0
         self.time = 0
 
-    def _solid(self, low: np.ndarray, high: np.ndarray) -> bool:
-        air = self.world.open()
+    def _top(self, low: np.ndarray, high: np.ndarray) -> float | None:
+        """The highest surface of any block reaching into the box, None if it is empty. A block stands as high in
+        its cell as its shape says: a layer of snow a little, a slab half."""
+        tall, top = self.world.height(), None
         spans = (range(int(np.floor(a)), int(np.floor(b)) + 1) for a, b in zip(low, high, strict=True))
-        return any(not air[self.world.block(*cell)] for cell in itertools.product(*spans))
+        for cell in itertools.product(*spans):
+            surface = cell[1] + tall[self.world.block(*cell)]
+            if surface > low[1] + 1e-9 and surface > cell[1]:
+                top = surface if top is None else max(top, surface)
+        return top
+
+    def _under(self, pos: np.ndarray) -> float | None:
+        return self._top(pos - (HALF, 0.0, HALF), pos + (HALF, HEIGHT, HALF) - 1e-9)
 
     def _blocked(self, pos: np.ndarray) -> bool:
-        return self._solid(pos - (HALF, 0.0, HALF), pos + (HALF, HEIGHT, HALF) - 1e-9)
+        return self._under(pos) is not None
 
     def _move(self) -> bool:
         """One tick of motion, an axis at a time; True if a wall stopped it."""
@@ -67,7 +85,8 @@ class Sim:
         for axis in (1, 0, 2):
             step = np.zeros(3)
             step[axis] = player.vel[axis]
-            if not self._blocked(player.pos + step):
+            surface = self._under(player.pos + step)
+            if surface is None:
                 player.pos = player.pos + step
                 if axis == 1:
                     player.on_ground = False
@@ -75,7 +94,13 @@ class Sim:
             if axis == 1:
                 player.on_ground = player.vel[1] < 0
                 if player.on_ground:
-                    player.pos[1] = np.floor(player.pos[1] + step[1]) + 1.0
+                    player.pos[1] = surface
+            elif player.on_ground and surface - player.pos[1] <= STEP and not self._blocked(
+                player.pos + step + (0.0, surface - player.pos[1], 0.0)
+            ):
+                player.pos = player.pos + step  # low enough to walk up: a slab, the next layer of snow
+                player.pos[1] = surface
+                continue
             else:
                 hit_wall = True  # stop flush against it, not a step short
                 edge = player.pos[axis] + step[axis] + np.sign(step[axis]) * HALF
@@ -94,6 +119,26 @@ class Sim:
                 return {"b": list(cell), "id": self.world.names[block], "f": "north", "d": round(float(distance), 2)}
         return None
 
+    def _warp(self) -> list[float] | None:
+        """The teleport: straight ahead from the eye until something solid or the item's range, feet on the
+        middle of the last cell with room for a player. None if that is where they already are."""
+        player, air = self.player, self.world.open()
+        eye = player.pos + (0.0, geo.EYE, 0.0)
+        heading = geo.direction(np.array(player.yaw), np.array(player.pitch))
+        landing = None
+        for distance in np.arange(0.25, WARP_RANGE + 0.01, 0.25):
+            cell = [int(v) for v in np.floor(eye + heading * distance)]
+            if not air[self.world.block(*cell)]:
+                break
+            if air[self.world.block(cell[0], cell[1] + 1, cell[2])]:
+                landing = cell
+        if landing is None or landing == [int(v) for v in np.floor(player.pos)]:
+            return None
+        player.pos = np.array(landing, dtype=np.float64) + (0.5, 0.0, 0.5)
+        player.vel = np.zeros(3)
+        self.warped += 1
+        return [float(v) for v in player.pos]
+
     def tick(self, action: dict) -> dict:
         """Plays one tick with the given keys, turn and slot; returns the recorder line for it."""
         player, keys = self.player, set(action.get("keys", ()))
@@ -102,6 +147,11 @@ class Sim:
         player.yaw += action.get("yaw", 0.0)
         player.pitch = float(np.clip(player.pitch + action.get("pitch", 0.0), -90.0, 90.0))
         player.slot = action.get("slot", player.slot)
+        if "use" in keys and not self.use_down and player.slot == self.warp_slot and self.warp_at < self.time:
+            self.warp_at = self.time + WARP_LAG
+        self.use_down = "use" in keys
+        if self.warp_at == self.time and (landed := self._warp()):
+            events.append({"k": "tp", "p": landed, "from": [0, 0, 0], "yaw": player.yaw, "pitch": player.pitch})
         sneak = "sneak" in keys
         forward = ("fwd" in keys) - ("back" in keys)
         strafe = ("left" in keys) - ("right" in keys)
@@ -129,7 +179,8 @@ class Sim:
         line |= {name: True for name, on in (("spr", sprint), ("snk", sneak), ("hc", hit_wall)) if on}
         if look:
             line["look"] = look
-        target = tuple(look["b"]) if look and "attack" in keys and look["id"] in self.breakable else None
+        mining = "attack" in keys and player.slot != self.warp_slot  # the teleport item digs nothing
+        target = tuple(look["b"]) if look and mining and look["id"] in self.breakable else None
         if target != self.digging:
             if self.digging is not None:
                 events.append({"k": "brk", "e": 0, "b": list(self.digging), "s": 10})
@@ -156,6 +207,9 @@ class Start:
     tick: int
     kinds: tuple[str, ...]
     human_broken: int  # what the player mined in the ticks that follow
+    destination: tuple[float, float, float] | None = None  # travel only: get here, mine nothing
+    human_ticks: int = 0  # travel only: how long the player took to come within reach of it
+    route: tuple[tuple[float, float, float], ...] = ()  # travel only: where the player went, as a guide would draw it
 
 
 def family(kind: str) -> tuple[str, ...]:
@@ -163,21 +217,35 @@ def family(kind: str) -> tuple[str, ...]:
     return next((names for names in ALIASES.values() if kind in names), (kind,))
 
 
-def find_starts(session: Path, ticks: int, every: int = 4) -> list[Start]:
-    """Take-over moments in the minutes training never saw, at most one per `ticks`."""
-    breaks = find_breaks(slim(read_ticks(session)))
+def find_starts(session: Path, ticks: int, every: int = 4, travel: float = 0.0) -> list[Start]:
+    """Take-over moments in the minutes training never saw, at most one per `ticks`: a hundred ticks before
+    a block went. With `travel`, just after one went while the next was at least that many blocks away;
+    those are for getting there, with nothing to mine on the way."""
+    kept = slim(read_ticks(session))
+    breaks = find_breaks(kept)
     at = np.array([found.tick for found in breaks])
     out: list[Start] = []
-    for found in breaks:
+    for index, found in enumerate(breaks):
         tick = found.tick - 100
         held_out = (tick // MINUTE) % VAL_EVERY == VAL_EVERY - 1
+        start = Start(session, tick, family(found.kind), int(((at > tick) & (at <= tick + ticks)).sum()))
+        if travel:
+            tick = breaks[index - 1].tick + 5 if index else 0
+            held_out = (tick // MINUTE) % VAL_EVERY == VAL_EVERY - 1
+            centre = np.array(found.pos) + 0.5
+            away = [np.linalg.norm(centre - t["p"]) if "p" in t else np.inf for t in kept[tick : found.tick]]
+            near = next((i for i, d in enumerate(away) if d <= REACH), None)
+            if not away or not travel <= away[0] <= TRAVEL_MAX or near is None or near > ticks:
+                continue
+            route = tuple(tuple(t["p"]) for t in kept[tick : tick + near : 5] if "p" in t)
+            start = Start(session, tick, (), 0, tuple(centre.tolist()), near, route)
         if held_out and tick > 600 and (not out or tick - out[-1].tick > ticks):
-            out.append(Start(session, tick, family(found.kind), int(((at > tick) & (at <= tick + ticks)).sum())))
+            out.append(start)
     return out[::every]
 
 
 def rollouts(policy: Policy, vocab: dict, starts: list[Start], ticks: int, decode: Decode | None = None,
-             seed: int = 0, speed: float = 0.36, break_ticks: int = 15, watch=None):  # fmt: skip
+             seed: int = 0, speed: float = 0.36, break_ticks: int = 15, watch=None, warp: bool = True):  # fmt: skip
     """For each start (all of one session): the policy plays the sim for `ticks`. Yields what happened.
 
     `watch(start, line, action, live)` is called after every simulated tick."""
@@ -198,23 +266,38 @@ def rollouts(policy: Policy, vocab: dict, starts: list[Start], ticks: int, decod
             running.append((start, live))
         if running and index == running[0][0].tick and "p" in tick:
             start, live = running.pop(0)
-            yield _play(live, tick, start, ticks, speed, break_ticks, watch)
+            yield _play(live, tick, start, ticks, speed, break_ticks, watch, warp)
         elif running and index == running[0][0].tick:
             running.pop(0)
         if not waiting and not running:
             return
 
 
-def _play(live: Live, tick: dict, start: Start, ticks: int, speed: float, break_ticks: int, watch) -> dict:
+def _play(live: Live, tick: dict, start: Start, ticks: int, speed: float, break_ticks: int, watch,
+          warp: bool = True) -> dict:  # fmt: skip
     live.ticks = max(live.ticks, WARM_UP)
     world = live.extractor.world  # shared: the sim changes it and tells the policy through "blk" events too
     player = Player(np.array(tick["p"], dtype=np.float64), *tick["r"], slot=tick.get("slot", 0))
-    sim = Sim(world, player, start.kinds, speed, break_ticks)
+    hotbar = live.extractor.state.hotbar
+    item = live.extractor.items.get(WARP_ITEM, -1)
+    sim = Sim(world, player, start.kinds, speed, break_ticks, hotbar.index(item) if item in hotbar else -1)
     action = {"keys": [], "yaw": 0.0, "pitch": 0.0}
     trace = {"pos": [], "yaw": [], "pitch": [], "command": [], "keys": [], "on_goal": [], "wall": []}
-    for _ in range(ticks):
+    route = [np.array(point) for point in start.route] + ([np.array(start.destination)] if start.destination else [])
+    passed = 0  # points of the route already come near
+    first = arrived = None  # the tick the first block went on; the tick the destination came within reach
+    for now in range(ticks):
         line = sim.tick(action)
+        if not warp:
+            live.vocab = live.vocab | {"commands": 2}  # play as if it had never been taught to teleport
+            live.sequencer.can_warp, live.sequencer.warp = False, None
+        while passed < len(route) - 1 and np.linalg.norm(route[passed] - player.pos) < AHEAD:
+            passed += 1
+        live.sequencer.destination = route[passed] if route else None
         action = live.step(line)
+        first = now if first is None and sim.broken else first
+        if arrived is None and start.destination and np.linalg.norm(player.pos - start.destination) <= REACH:
+            arrived = now
         if watch:
             watch(start, line, action, live)
         goal = action.get("goal")
@@ -226,8 +309,13 @@ def _play(live: Live, tick: dict, start: Start, ticks: int, speed: float, break_
         trace["keys"].append(action["keys"])
         trace["on_goal"].append(bool(block and line.get("look", {}).get("b") == list(block)))
         trace["wall"].append("hc" in line)
-    return summarise(trace) | {"broken": sim.broken, "human_broken": start.human_broken,
-                               "session": start.session.name, "start": start.tick}  # fmt: skip
+    out = summarise(trace) | {"warped": sim.warped, "session": start.session.name, "start": start.tick}
+    if start.destination:
+        left = float(np.linalg.norm(player.pos - start.destination))
+        return out | {"arrived": ticks if arrived is None else arrived, "there": arrived is not None,
+                      "left": round(left, 1), "human_ticks": start.human_ticks}  # fmt: skip
+    return out | {"first": ticks if first is None else first, "broken": sim.broken,
+                  "human_broken": start.human_broken}  # fmt: skip
 
 
 def summarise(trace: dict) -> dict:
@@ -236,7 +324,8 @@ def summarise(trace: dict) -> dict:
     pressed = {key: sum(key in keys for keys in trace["keys"]) for key in ("fwd", "jump", "attack", "sneak", "sprint")}
     return {
         "ticks": len(command), "go": int((command == 1).sum()), "break": int((command == 2).sum()),
-        "idle": int((command == 0).sum()), "walked": round(float(steps.sum()), 1),
+        "warp": int((command == 3).sum()),
+        "idle": int((command == 0).sum()), "walked": round(float(steps[steps < 3].sum()), 1),
         "wall": int(np.sum(trace["wall"])), "on_goal": int(np.sum(trace["on_goal"])),
         "turn": round(float(np.abs(yaw).mean()), 2),  # degrees a tick
         "jitter": round(float(np.abs(np.diff(yaw)).mean()), 2),  # how much the turn changes tick to tick

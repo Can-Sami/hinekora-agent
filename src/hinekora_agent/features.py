@@ -15,11 +15,11 @@ import numpy as np
 
 from . import geometry as geo
 from .actions import KEYS
-from .labels import BREAK, Goal, find_breaks, find_goals, slim
+from .labels import BREAK, GO, WARP, Goal, find_breaks, find_far, find_goals, find_warps, slim
 from .session import load_meta, read_ticks
 from .world import World
 
-VERSION = 4  # 3: a GO or BREAK command every tick; 4: GO looks two seconds ahead, not ten
+VERSION = 6  # 5: WARP, the teleports; 6: block shapes, the far goal, and the labels without WARP beside
 RADIUS = 16  # the cube everything below is read from
 GRID_Y = (-4, 7)  # rows from the feet block: 4 below to 6 above
 GRID_HALF = 7
@@ -113,7 +113,8 @@ class Extractor:
                 moved = True
         return moved
 
-    def add(self, tick: dict, goal: Goal | None) -> None:
+    def add(self, tick: dict, goal: Goal | None, free: Goal | None = None, far=None) -> None:
+        """`free` is the goal as it is without a WARP command, `far` where that walk is heading."""
         moved = self.apply(tick)
         state = self.state
         row: dict[str, object] = {
@@ -125,12 +126,18 @@ class Extractor:
             "slot": tick.get("slot", 0),
             "rot": tick.get("r", (0.0, 0.0)),
         }
-        row.update(self.observe(tick, goal) if "p" in tick else {})
+        if "p" in tick:
+            row.update(self.observe(tick, goal, far))
+            pos = np.array(tick["p"], dtype=np.float64)
+            eye = pos + (0.0, geo.EYE_SNEAKING if tick.get("snk") else geo.EYE, 0.0)
+            row["free_goal"] = self._goal(free, pos, eye, *tick["r"])[0]
+            row["free_type"] = free.command if free else 0
         for key, value in row.items():
             self.rows.setdefault(key, []).append(value)
 
-    def observe(self, tick: dict, goal: Goal | None) -> dict[str, object]:
-        """What the player could know after this tick; `apply` must have seen the tick first."""
+    def observe(self, tick: dict, goal: Goal | None, far=None) -> dict[str, object]:
+        """What the player could know after this tick; `apply` must have seen the tick first. `far` is the
+        place the walk is heading for beyond the goal, if the policy is one that is told."""
         state, world = self.state, self.world
         pos = np.array(tick["p"], dtype=np.float64)
         yaw, pitch = tick["r"]
@@ -161,15 +168,17 @@ class Extractor:
             "self": own.astype(np.float32), "hotbar": state.hotbar, "grid": grid,
             "ray_dist": ray_dist, "ray_kind": ray_kind, "goal": goal_row, "goal_kind": goal_kind,
             "goal_type": goal.command if goal else 0, "boi": boi, "boi_mask": boi_mask,
+            "far": self._goal(Goal(GO, tuple(far)) if far is not None else None, pos, eye, yaw, pitch)[0],
             "ents": ents, "ent_mask": ent_mask, "look": look, "look_kind": look_kind,
         }  # fmt: skip
 
     def _goal(self, goal: Goal | None, pos, eye, yaw: float, pitch: float) -> tuple[np.ndarray, int]:
-        """Where the goal is from the player: from the eye to a block, from the feet to a place."""
+        """Where the goal is from the player: from the eye to a block or to where a teleport lands, from the
+        feet to a place to walk to."""
         row = np.zeros(GOAL_DIM, dtype=np.float32)
         if goal is None:
             return row, 0
-        ego = geo.to_ego(np.array(goal.point) - (eye if goal.command == BREAK else pos), yaw)
+        ego = geo.to_ego(np.array(goal.point) - (pos if goal.command == GO else eye), yaw)
         distance = float(np.linalg.norm(ego))
         bearing = np.arctan2(ego[0], ego[2])
         rise = -np.degrees(np.arctan2(ego[1], np.hypot(ego[0], ego[2])))
@@ -275,11 +284,14 @@ SHAPES = {
     "ray_dist": ((len(RAY_YAW) * len(RAY_PITCH),), np.float32),
     "ray_kind": ((len(RAY_YAW) * len(RAY_PITCH),), np.uint16),
     "goal": ((GOAL_DIM,), np.float32), "goal_kind": ((), np.uint16), "goal_type": ((), np.uint8),
+    "far": ((GOAL_DIM,), np.float32),
     "boi": ((BOI_MAX, BOI_DIM), np.float32), "boi_mask": ((BOI_MAX,), bool),
     "ents": ((ENT_MAX, ENT_DIM), np.float32), "ent_mask": ((ENT_MAX,), bool),
     "look": ((LOOK_DIM,), np.float32), "look_kind": ((), np.uint16),
 }  # fmt: skip
 OBSERVATION = tuple(SHAPES)
+# the same ticks labelled without WARP: a run trained with `free` swaps these in for goal and goal_type
+FREE = {"free_goal": ((GOAL_DIM,), np.float32), "free_type": ((), np.uint8)}
 
 
 def extract(session: Path, out: Path) -> dict:
@@ -287,11 +299,15 @@ def extract(session: Path, out: Path) -> dict:
     meta = load_meta(session)
     kept = slim(read_ticks(session))
     breaks = find_breaks(kept)
-    goals = find_goals(kept, breaks)
+    warps = find_warps(kept)
+    goals = find_goals(kept, breaks, warps)
+    free = find_goals(kept, breaks)
+    far = find_far(kept, free)
     del kept
     extractor = Extractor(float(meta.get("sampling", {}).get("entityRadius", 24.0)))
     for index, tick in enumerate(read_ticks(session)):
-        extractor.add(tick, goals[index] if index < len(goals) else None)
+        known = index < len(goals)
+        extractor.add(tick, *((goals[index], free[index], far[index]) if known else (None, None, None)))
     arrays = _align(extractor.rows)
     out.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(out / "features.npz", **arrays)
@@ -302,7 +318,8 @@ def extract(session: Path, out: Path) -> dict:
     }  # fmt: skip
     (out / "names.json").write_text(json.dumps(names))
     return {"session": session.name, "rows": int(len(arrays["valid"])), "usable": int(arrays["valid"].sum()),
-            "breaks": len(breaks), "breaking": int((arrays["goal_type"][arrays["valid"]] == BREAK).sum())}  # fmt: skip
+            "breaks": len(breaks), "breaking": int((arrays["goal_type"][arrays["valid"]] == BREAK).sum()),
+            "warps": len(warps), "warping": int((arrays["goal_type"][arrays["valid"]] == WARP).sum())}  # fmt: skip
 
 
 def _align(rows: dict[str, list]) -> dict[str, np.ndarray]:
@@ -313,8 +330,7 @@ def _align(rows: dict[str, list]) -> dict[str, np.ndarray]:
     episode = np.array(rows["episode"])
     rot = np.array(rows["rot"], dtype=np.float64)
     out: dict[str, np.ndarray] = {}
-    for key in OBSERVATION:
-        shape, kind = SHAPES[key]
+    for key, (shape, kind) in (SHAPES | FREE).items():
         full = np.zeros((count, *shape), dtype=kind)
         if rows.get(key):  # only ticks with a player have an entry
             full[has_player] = np.array(rows[key], dtype=kind)

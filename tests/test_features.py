@@ -80,3 +80,38 @@ def test_a_walk_aims_a_few_blocks_ahead_and_ends_where_the_player_stops_or_start
     gap[30]["ev"] = [{"k": "world"}]
     assert find_goals(gap, [])[25].point[2] == gap[29]["p"][2]  # never into the next world
     assert find_goals([{"ev": []}, *_walk(3, 0.2)], [])[0] is None  # no player, no goal
+
+
+def test_a_teleport_is_its_own_command_and_no_walk_aims_across_it():
+    void = {"k": "held", "v": {"sb": "ASPECT_OF_THE_VOID", "name": "Aspect of the Void"}}
+    ticks = [{"p": [0.5, 65.0, 0.5 + 0.2 * t], "ev": [], "km": []} for t in range(60)]
+    ticks += [{"p": [0.5, 65.0, 22.5 + 0.2 * t], "ev": [], "km": []} for t in range(40)]  # ten blocks on at tick 60
+    ticks[50]["ev"] = [void]
+    ticks[57]["km"] = ["use"]  # the server answers three ticks later
+    ticks[80]["km"] = ["use"]  # a click that moved nobody
+    kept = labels.slim(ticks)
+    warps = labels.find_warps(kept)
+    assert warps == [labels.Warp(57, 60)]
+    goals = find_goals(kept, [], warps)
+    assert [g.command for g in goals[36:38]] == [labels.GO, labels.WARP]  # twenty ticks before the click
+    assert all(g.command == labels.WARP and g.point == (0.5, 65.0, 22.5) for g in goals[37:60])
+    assert goals[60].command == labels.GO
+    assert goals[20].point[2] == ticks[37]["p"][2]  # the walk before it ends where the teleport began
+
+    drill = labels.slim([t | {"ev": [e for e in t["ev"] if e is not void]} for t in ticks])
+    assert labels.find_warps(drill) == []  # the same jump with another item in hand is not one
+
+
+def test_the_far_goal_looks_past_a_teleport_and_stops_where_mining_starts():
+    void = {"k": "held", "v": {"sb": "ASPECT_OF_THE_VOID", "name": "Aspect of the Void"}}
+    ticks = [{"p": [0.5, 65.0, 0.5 + 0.2 * t], "ev": [], "km": []} for t in range(60)]
+    ticks += [{"p": [0.5, 65.0, 22.5 + 0.2 * t], "ev": [], "km": []} for t in range(40)]
+    ticks[50]["ev"], ticks[57]["km"] = [void], ["use"]
+    kept = labels.slim(ticks)
+    free = find_goals(kept, [])
+    assert free[57].command == labels.GO and free[57].point[2] == 22.5  # no WARP: the carrot is over the jump
+    far = labels.find_far(kept, free)
+    assert far[0][2] == 22.5 and far[57][2] == ticks[99]["p"][2]  # twenty blocks on; or where the walk ends
+    mined = labels.Break(99, (0, 66, 30), "minecraft:stone")
+    stop = labels.find_far(kept, find_goals(kept, [mined]))
+    assert stop[98] is None and stop[60][2] < 27.0  # not while mining, and no further than where it began

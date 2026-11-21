@@ -55,3 +55,37 @@ def test_a_policy_plays_the_sim_from_a_recorded_moment(session, tmp_path):
     (result,) = list(rollouts(policy, vocab, [start], 40, speed=0.1))
     assert result["ticks"] == 40 and result["human_broken"] == 1 and result["break"] + result["go"] > 0
     assert mean([result, result])["rollouts"] == 2
+
+
+def test_the_teleport_item_carries_the_player_ahead_until_something_is_in_the_way():
+    sim = _sim(pos=np.array([8.5, 65.0, 2.5]), slot=2)
+    sim.warp_slot = 2
+    lines = [sim.tick({"keys": ["use"], "slot": 2}) for _ in range(4)]  # held down: one click
+    assert lines[2]["p"][2] == 2.5 and lines[3]["p"][::2] == [8.5, 12.5]  # the server answers three ticks on
+    assert lines[3]["ev"][-1]["k"] == "tp" and sim.warped == 1
+    sim.world.set_block(8, 66, 15, "minecraft:stone")
+    sim.tick({"keys": []})
+    lines = [sim.tick({"keys": ["use"]}) for _ in range(4)]
+    assert lines[3]["p"][::2] == [8.5, 14.5]  # stopped short of the block at eye height
+    other = _sim()
+    assert [other.tick({"keys": ["use"]}) for _ in range(5)][-1]["p"][2] == 2.5  # another item: nothing
+    held = _sim(pos=np.array([0.5, 65.0, 0.5]), pitch=25.0, slot=2)
+    held.warp_slot = 2
+    assert all("dig" not in held.tick({"keys": ["attack"]}) for _ in range(6))  # it does not mine
+
+
+def test_a_ramp_of_snow_is_walked_up_and_a_whole_block_is_not():
+    sim = _sim()
+    for step, z in enumerate(range(5, 12)):  # each a layer thicker than the last, then the block they lead up to
+        sim.world.set_block(8, 65, z, f"minecraft:snow[layers={step + 2}]")
+    for x in (7, 8, 9):
+        sim.world.set_block(x, 65, 12, "minecraft:snow_block")
+    lines = [sim.tick({"keys": ["fwd"]}) for _ in range(50)]
+    assert lines[-1]["p"][1] == 66.0 and lines[-1]["p"][2] > 12.0 and not any("hc" in line for line in lines)
+    sim = _sim()
+    sim.world.set_block(8, 65, 6, "minecraft:snow_block")
+    lines = [sim.tick({"keys": ["fwd"]}) for _ in range(40)]
+    assert lines[-1]["p"][1] == 65.0 and lines[-1]["p"][2] < 6.0 and "hc" in lines[-1]  # that takes a jump
+    sim.world.set_block(8, 65, 6, "minecraft:stone_slab[type=bottom]")
+    lines = [sim.tick({"keys": ["fwd"]}) for _ in range(20)]
+    assert lines[-1]["p"][2] > 6.3  # half a block: up and over

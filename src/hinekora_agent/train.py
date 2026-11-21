@@ -12,7 +12,7 @@ from torch.nn import functional as fn
 from .actions import PITCH_MAX, YAW_MAX, bin_centres, from_bin
 from .dataset import MOTION, Windows, build_vocab, load_session, windows
 from .features import OBSERVATION
-from .labels import BREAK, GO
+from .labels import BREAK, GO, WARP
 from .model import Config, Policy
 
 WEIGHTS = {"keys": 1.0, "slot": 0.5, "yaw": 1.0, "pitch": 1.0}
@@ -29,6 +29,10 @@ class Run:
     lr: float = 3e-4
     change_weight: float = 4.0  # how much more a key going down or up counts than a key staying as it was
     keep_all: bool = False  # also write step-N.pt at every check, to choose between them by playing the sim
+    free: bool = False  # no WARP command: the goal and where the walk is heading, the teleport is the policy's call
+    # a vocabulary entry per shape of a block (each thickness of snow, a lower slab). Off: in the simulator the
+    # policy mined 7.2 blocks with them and 7.8 without, the floor being split eight ways
+    shaped: bool = False
     blind: bool = False  # hide the player's own motion, so "keep doing what I was doing" cannot be read off it
     eval_every: int = 0  # steps between held-out checks; the best one is the checkpoint kept
     overfit: int = 0  # train and test on this many windows: proves the wiring, nothing else
@@ -52,9 +56,13 @@ def losses(logits: dict[str, torch.Tensor], batch: dict[str, torch.Tensor],
     # a held key is right most ticks just by staying held; the ticks that take skill are the changes
     before = torch.cat([batch["prev_keys"][:, :, None], batch["keys"][:, :, :-1]], 2)
     weight = (1.0 + (change_weight - 1.0) * (batch["keys"] != before))[mask]
+    # the same for the hotbar: a switch is one tick in hundreds, and the tick that takes the teleport item out
+    slot = fn.cross_entropy(logits["slot"][mask], batch["slot"][mask], reduction="none")
+    held = torch.cat([batch["prev_slot"][:, :, None], batch["slot"][:, :, :-1]], 2)
+    switch = (1.0 + (change_weight - 1.0) * (batch["slot"] != held))[mask]
     return {
         "keys": (keys[mask] * weight).sum() / weight.sum(),
-        "slot": fn.cross_entropy(logits["slot"][mask], batch["slot"][mask]),
+        "slot": (slot * switch).sum() / switch.sum(),
         "yaw": fn.cross_entropy(logits["yaw"][cam], batch["yaw"][cam]),
         "pitch": fn.cross_entropy(logits["pitch"][cam], batch["pitch"][cam]),
     }
@@ -105,7 +113,8 @@ def evaluate(policy: Policy, data: Windows, device: torch.device, batch: int = 1
     tilting = np.abs(c["pitch_true"]) > TURN
     share = lambda ok, where: float(ok[where].mean()) if where.any() else 0.0  # noqa: E731
     by_command = {}
-    for name, code in (("go", GO), ("break", BREAK)):  # the same numbers per command: one can hide the other
+    # the same numbers per command: one can hide the other
+    for name, code in (("go", GO), ("break", BREAK), ("warp", WARP)):
         ticks, cam_ticks = c["command"] == code, c["command_cam"] == code
         by_command |= {
             f"{name}_key_change_acc": share(c["keys"] == c["keys_true"], key_changed & ticks[:, None]),
@@ -138,8 +147,16 @@ def train(run: Run, config: Config = Config()) -> dict[str, float]:  # noqa: B00
     folders = sorted(p.parent for p in run.features.glob("*/features.npz"))
     if not folders:
         raise SystemExit(f"no extracted sessions under {run.features}; run `hka extract` first")
-    vocab = build_vocab(folders)
+    vocab = build_vocab(folders, plain=not run.shaped)
+    vocab["commands"] = BREAK if run.free else WARP  # the highest command it was trained on: playing gives no other
+    vocab["free"] = run.free
     sessions = [load_session(folder, vocab) for folder in folders]
+    for arrays in sessions:
+        free_goal, free_type = arrays.pop("free_goal"), arrays.pop("free_type")
+        if run.free:
+            arrays["goal"], arrays["goal_type"] = free_goal, free_type
+        else:
+            arrays["far"] = np.zeros_like(arrays["far"])  # told what to do each tick, it is not told where to
     if run.blind:
         vocab["blind"] = True  # travels with the checkpoint: playing has to hide the same things
         for arrays in sessions:

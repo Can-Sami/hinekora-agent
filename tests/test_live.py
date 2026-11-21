@@ -99,3 +99,29 @@ def test_flow_keeps_a_turn_to_one_side_where_sampling_shakes(session, tmp_path):
     flow, sample = turns(Decode("flow", temperature=1.0, hold=0.9)), turns(Decode("sample", temperature=1.0))
     assert flips(flow) < 0.2 < flips(sample)
     assert np.abs(flow).max() <= 60 and (flow > 0).any() and (flow < 0).any()
+
+
+def test_sequencer_teleports_down_a_long_open_way_and_plans_again_where_it_lands():
+    cells = bytearray(4096)
+    for i in range(256):
+        cells[i] = 1
+    floor = {"y": 4, "pal": ["minecraft:air", "minecraft:stone"], "w": 1}
+    floor["idx"] = base64.b64encode(bytes(cells)).decode()
+    world = World()
+    for z in (0, 1):
+        world.put_chunk({"k": "chunk", "x": 0, "z": z, "s": [floor, {"y": 3, "pal": ["minecraft:stone"]}]})
+    world.set_block(8, 65, 24, "minecraft:clay")
+    sequencer = Sequencer(block_names(["tungsten"]))
+    walk = sequencer.goal(world, _tick(0, p=[8.5, 65.0, 2.5]))
+    assert walk.command == labels.GO and len(sequencer.way) > 14  # nothing to teleport with
+    sequencer.can_warp = True
+    warp = sequencer.goal(world, _tick(1, p=[8.5, 65.0, 2.5]))
+    assert warp.command == labels.WARP and warp.point == (8.5, 65.0, 11.5)  # ten blocks from the eye, no further
+    assert sequencer.goal(world, _tick(2, p=[8.5, 65.0, 3.0])).point == warp.point  # it stays the goal
+    landed = sequencer.goal(world, _tick(3, p=[8.5, 65.0, 11.5]))
+    assert sequencer.warps == 1 and landed.command == labels.GO  # nine blocks left: walked
+
+    stuck = Sequencer(block_names(["tungsten"]))
+    stuck.can_warp = True
+    goals = [stuck.goal(world, _tick(t, p=[8.5, 65.0, 2.5])) for t in range(60)]
+    assert goals[30].command == labels.WARP and goals[-1].command == labels.GO  # given up on: walk

@@ -1,10 +1,11 @@
 """Hindsight labels: what the player turned out to be doing, read from the stream.
 
-Every tick gets one of two commands. BREAK: the player is within reach of a block they go on
-to finish mining, and stays within reach until it breaks. GO: everything else; the goal is
+Every tick gets one of three commands. BREAK: the player is within reach of a block they go on
+to finish mining, and stays within reach until it breaks. WARP: the player is about to teleport
+with the Aspect of the Void; the goal is where they land. GO: everything else; the goal is
 where the player turned out to be a few blocks further on, a carrot on a stick along the path
-they took. Code that plays the policy gives the same two commands: a point a few blocks along
-a planned path, then the block once it is within reach.
+they took. Code that plays the policy gives the same commands: a point a few blocks along a
+planned path, a place further down it to teleport to, then the block once it is within reach.
 """
 
 from collections.abc import Iterable
@@ -15,17 +16,23 @@ import numpy as np
 from .geometry import EYE, EYE_SNEAKING
 from .world import bare
 
-GO, BREAK = 1, 2
+GO, BREAK, WARP = 1, 2, 3
+WARP_ITEM = "ASPECT_OF_THE_VOID"
+WARP_LEAD = 20  # ticks before the click that are already about the teleport: taking the item out, aiming
+WARP_LAG = 8  # ticks the server may take to answer the click
+WARP_JUMP = 3.0  # blocks in one tick that only a teleport covers
 REACH = 5.0  # blocks from the eye to the block's centre
 BREAK_LEAD = 100  # ticks: a BREAK starts at most this long before the block goes
 CARROT = 6.0  # blocks ahead along the player's own path
 CARROT_TICKS = 40  # two seconds: a player who waits and then walks is waiting now, not walking
+FAR = 20.0  # blocks: where the walk is heading beyond the carrot, teleports and all
+FAR_TICKS = 100
 
 
 @dataclass(frozen=True)
 class Goal:
     command: int
-    point: tuple[float, float, float]  # GO: the feet position to reach; BREAK: the block's centre
+    point: tuple[float, float, float]  # GO, WARP: the feet position to reach; BREAK: the block's centre
     block: tuple[int, int, int] | None = None
     kind: str = ""  # BREAK: the block id
 
@@ -68,12 +75,45 @@ def slim(ticks: Iterable[dict]) -> list[dict]:
     out = []
     for tick in ticks:
         kept = {key: tick[key] for key in ("p", "snk", "dig", "look", "auto") if key in tick}
-        kept["ev"] = [event for event in tick.get("ev", ()) if event["k"] in ("blk", "world", "gap")]
+        kept["use"] = "use" in tick.get("km", ())
+        kept["ev"] = [event for event in tick.get("ev", ()) if event["k"] in ("blk", "world", "gap", "held")]
         out.append(kept)
     return out
 
 
-def find_goals(ticks: list[dict], breaks: list[Break]) -> list[Goal | None]:
+@dataclass(frozen=True)
+class Warp:
+    """The player clicked the Aspect of the Void on `click` and stood somewhere else from `land` on."""
+
+    click: int
+    land: int
+
+
+def find_warps(ticks: list[dict]) -> list[Warp]:
+    """Clicks with the teleport item in hand that were followed by a jump no walk could make.
+
+    A click that moved nobody (no mana, a wall in the face) is not one: nothing shows what it was for."""
+    warps: list[Warp] = []
+    holding, was_down, last = False, False, -1
+    for index, tick in enumerate(ticks):
+        for event in tick["ev"]:
+            if event["k"] == "held":
+                holding = (event["v"] or {}).get("sb") == WARP_ITEM
+        down = tick["use"] and "p" in tick
+        if down and not was_down and holding and "auto" not in tick and index > last:
+            for after in range(index, min(index + WARP_LAG, len(ticks) - 1)):
+                here, there = ticks[after], ticks[after + 1]
+                if "p" not in here or "p" not in there or any(e["k"] in ("world", "gap") for e in there["ev"]):
+                    break
+                if np.linalg.norm(np.subtract(there["p"], here["p"])) > WARP_JUMP:
+                    warps.append(Warp(index, after + 1))
+                    last = after
+                    break
+        was_down = down
+    return warps
+
+
+def find_goals(ticks: list[dict], breaks: list[Break], warps: list[Warp] = ()) -> list[Goal | None]:
     """One goal per tick; None where there is no player."""
     count = len(ticks)
     pos = np.full((count, 3), np.nan)
@@ -88,7 +128,7 @@ def find_goals(ticks: list[dict], breaks: list[Break]) -> list[Goal | None]:
             eye[index] = pos[index] + (0.0, EYE_SNEAKING if tick.get("snk") else EYE, 0.0)
     here = ~np.isnan(pos[:, 0])
     goals: list[Goal | None] = [None] * count
-    breaking = np.zeros(count, dtype=bool)
+    taken = np.zeros(count, dtype=bool)  # ticks that are about a block or a teleport, not a walk
     previous = 0
     for found in breaks:
         centre = np.array(found.pos) + 0.5
@@ -99,16 +139,46 @@ def find_goals(ticks: list[dict], breaks: list[Break]) -> list[Goal | None]:
         goal = Goal(BREAK, tuple(centre.tolist()), found.pos, found.kind)
         for index in range(start, found.tick):
             goals[index] = goal
-        breaking[start : found.tick] = True
+        taken[start : found.tick] = True
         previous = found.tick
-    target = _carrots(pos, here, episode, breaking)
-    for index in np.flatnonzero(here & ~breaking).tolist():
+    previous = 0
+    for warp in warps:  # a block being mined keeps its ticks
+        goal = Goal(WARP, tuple(pos[warp.land].tolist()))
+        start = max(warp.click - WARP_LEAD, previous)
+        while start < warp.click and (episode[start] != episode[warp.click] or not here[start]):
+            start += 1
+        for index in range(start, warp.land):
+            if not taken[index] and here[index]:
+                goals[index] = goal
+        taken[start : warp.land] = True  # no walk's goal lies beyond a teleport
+        previous = warp.land
+    target = _carrots(pos, here, episode, taken)
+    for index in np.flatnonzero(here & ~taken).tolist():
         goals[index] = Goal(GO, tuple(pos[target[index]].tolist()))
     return goals
 
 
-def _carrots(pos: np.ndarray, here: np.ndarray, episode: np.ndarray, breaking: np.ndarray) -> np.ndarray:
-    """Per tick, the later tick whose position is the goal: the first one CARROT blocks away, or where
+def find_far(ticks: list[dict], goals: list[Goal | None]) -> list[tuple[float, float, float] | None]:
+    """Per tick of a walk, where the player was `FAR` blocks on or five seconds later, whichever came first,
+    however they got there. With this beside the carrot, walking or teleporting is the policy's to choose."""
+    count = len(ticks)
+    pos = np.full((count, 3), np.nan)
+    episode = np.zeros(count, dtype=np.int64)
+    current = 0
+    for index, tick in enumerate(ticks):
+        current += sum(event["k"] in ("world", "gap") for event in tick["ev"])
+        episode[index] = current
+        if "p" in tick:
+            pos[index] = tick["p"]
+    here = ~np.isnan(pos[:, 0])
+    mining = np.array([goal is not None and goal.command == BREAK for goal in goals])
+    target = _carrots(pos, here, episode, mining, FAR, FAR_TICKS)
+    return [tuple(pos[target[i]].tolist()) if here[i] and not mining[i] else None for i in range(count)]
+
+
+def _carrots(pos: np.ndarray, here: np.ndarray, episode: np.ndarray, breaking: np.ndarray,
+             distance: float = CARROT, within: int = CARROT_TICKS) -> np.ndarray:  # fmt: skip
+    """Per tick, the later tick whose position is the goal: the first one `distance` blocks away, or where
     the walk ends sooner (the player stops, starts on a block, or the episode is over)."""
     count = len(pos)
     index = np.arange(count)
@@ -119,12 +189,12 @@ def _carrots(pos: np.ndarray, here: np.ndarray, episode: np.ndarray, breaking: n
             end = i
         elif breaking[i + 1] and not breaking[i]:
             end = i + 1  # where the player stood to mine is where this walk was going
-        limit[i] = min(end, i + CARROT_TICKS)
+        limit[i] = min(end, i + within)
     target, found = limit.copy(), np.zeros(count, dtype=bool)
     with np.errstate(invalid="ignore"):
-        for ahead in range(1, CARROT_TICKS + 1):
+        for ahead in range(1, within + 1):
             later = np.minimum(index + ahead, count - 1)
-            far = ~found & (index + ahead <= limit) & (np.linalg.norm(pos[later] - pos, axis=1) >= CARROT)
+            far = ~found & (index + ahead <= limit) & (np.linalg.norm(pos[later] - pos, axis=1) >= distance)
             target[far] = later[far]
             found |= far
     return target

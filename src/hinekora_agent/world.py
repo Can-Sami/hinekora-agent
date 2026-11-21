@@ -8,7 +8,7 @@ AIR = ("minecraft:air", "minecraft:cave_air", "minecraft:void_air")
 SIDE = 16
 # blocks a player walks and looks through; the features do not use this (there, anything but air is solid)
 THIN = (
-    "minecraft:snow", "minecraft:light", "minecraft:torch", "minecraft:wall_torch", "minecraft:redstone_torch",
+    "minecraft:light", "minecraft:torch", "minecraft:wall_torch", "minecraft:redstone_torch",
     "minecraft:rail", "minecraft:tripwire", "minecraft:string", "minecraft:short_grass", "minecraft:fern",
 )  # fmt: skip
 
@@ -19,8 +19,32 @@ def bare(name: str) -> str:
     return name if cut < 0 else name[:cut]
 
 
+def shaped(name: str) -> str:
+    """The block id with only what decides how high it stands: snow keeps its layers, a slab or stairs in the
+    lower half of the block says so. The tunnels are ramps of snow layers; without them every ramp is a step."""
+    base = bare(name)
+    if base == "minecraft:snow":
+        at = name.find("layers=")
+        return f"{base}[layers={name[at + 7] if at >= 0 else 1}]"
+    if base.endswith("_slab") and "type=bottom" in name:
+        return base + "[type=bottom]"
+    if base.endswith("_stairs") and "half=bottom" in name:
+        return base + "[half=bottom]"
+    return base
+
+
+def height(name: str) -> float:
+    """How far up its cell a block of this `shaped` name stands in a walker's way, 0 for none."""
+    base = bare(name)
+    if base == "minecraft:snow":
+        return (int(name[name.find("layers=") + 7]) - 1) / 8.0  # one layer is walked through
+    if base in AIR or base in THIN or base.endswith(("_carpet", "_button")):
+        return 0.0
+    return 0.5 if name.endswith(("[type=bottom]", "[half=bottom]")) else 1.0  # stairs: their lower step
+
+
 class World:
-    """Blocks as small integers; `names[id]` is the block id without properties. Id 0 is air."""
+    """Blocks as small integers; `names[id]` is the `shaped` block id. Id 0 is air."""
 
     def __init__(self) -> None:
         self.names: list[str] = [AIR[0]]
@@ -29,9 +53,10 @@ class World:
         self._columns: dict[tuple[int, int], dict[int, int | np.ndarray]] = {}
         self._air = np.ones(1, dtype=bool)
         self._open = np.ones(1, dtype=bool)
+        self._height = np.zeros(1)
 
     def id_of(self, name: str) -> int:
-        name = bare(name)
+        name = shaped(name)
         found = self._ids.get(name)
         if found is None:
             found = len(self.names)
@@ -48,8 +73,14 @@ class World:
     def open(self) -> np.ndarray:
         """Lookup table: open()[id] is True for air and for blocks too thin to stand in the way."""
         if len(self._open) != len(self.names):
-            self._open = np.array([n in AIR or n in THIN or n.endswith(("_carpet", "_button")) for n in self.names])
+            self._open = np.array([height(n) == 0.0 or bare(n) == "minecraft:snow" for n in self.names])
         return self._open
+
+    def height(self) -> np.ndarray:
+        """Lookup table: height()[id] is how far up its cell the block stands, see `height`."""
+        if len(self._height) != len(self.names):
+            self._height = np.array([height(n) for n in self.names])
+        return self._height
 
     def clear(self) -> None:
         """A new world: nothing from the old one is there any more. Ids are kept."""
