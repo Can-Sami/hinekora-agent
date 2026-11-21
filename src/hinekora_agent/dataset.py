@@ -20,7 +20,7 @@ VAL_EVERY = 7
 MOTION = [0, 1, 2, 7, 8]
 
 
-def build_vocab(feature_dirs: list[Path]) -> dict[str, list[str]]:
+def build_vocab(feature_dirs: list[Path], plain: bool = False) -> dict[str, list[str]]:
     """The most common blocks and items over all sessions, in a fixed order."""
     blocks: dict[str, int] = {}
     items: dict[str, int] = {}
@@ -28,6 +28,7 @@ def build_vocab(feature_dirs: list[Path]) -> dict[str, list[str]]:
         names = json.loads((folder / "names.json").read_text())
         for index, count in names["block_counts"].items():
             name = names["blocks"][int(index)]
+            name = bare(name) if plain else name  # plain: a block is its id, whatever its shape
             blocks[name] = blocks.get(name, 0) + count
         for item in names["items"]:
             items[item] = items.get(item, 0) + 1

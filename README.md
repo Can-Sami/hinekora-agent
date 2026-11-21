@@ -37,28 +37,38 @@ recorded belongs in this repository: sessions contain other players' names and c
 | Step | File | What it does |
 |---|---|---|
 | Read | `session.py`, `world.py` | Ticks in order; the world rebuilt from `chunk` and `blk` events, so any block at any tick is known |
-| Label | `labels.py` | Every tick is a BREAK or a GO, read from what the player went on to do (below) |
+| Label | `labels.py` | Every tick is a BREAK, a WARP or a GO, read from what the player went on to do (below) |
 | Featurize | `features.py` | Per tick: own state, hotbar, the command and where its goal is, crosshair target, a 15x11x15 block grid turned to face the way the player faces, a fan of 77 sight lines, the nearest blocks of the goal's kind, the nearest 16 entities |
 | Batch | `dataset.py` | Shared block and item vocabulary; windows of 128 ticks; every seventh minute held out |
 | Model | `model.py` | One encoder per input, a 2-layer GRU, heads for 9 keys, hotbar slot, yaw and pitch (21 bins each) over the next 8 ticks |
 | Train | `train.py` | Cross-entropy on the player's own inputs; reports how close the first predicted action is, per command |
-| Plan | `plan.py`, `live.py` | Picks a block, finds a walkable way to a spot it can be mined from, gives GO then BREAK |
+| Plan | `plan.py`, `live.py` | Picks a block, finds a walkable way to a spot it can be mined from, gives GO (or WARP down a long open stretch), then BREAK |
 | Play | `live.py` | Tick lines from the game in, the next tick's input out |
 | Check | `sim.py` | A stand-in for the game: the policy plays from held-out moments of the recordings |
 
-### The two commands
+### The three commands
 
 Labels come from hindsight, so nothing is labelled by hand.
 
 - **BREAK**: the ticks before a block breaks during which the player stayed
   within 5 blocks of it (at most 5 s). The goal is the block.
+- **WARP**: the 20 ticks before a click of the Aspect of the Void that moved
+  the player, and the wait for the server. The goal is where they landed.
 - **GO**: every other tick. The goal is where the player was once they had
   moved 6 blocks from here, or where they were 2 s later if they had not, or
   where they stood when the next BREAK began. A player standing still has a
   goal at their feet, so "stay" is learned from the same command.
 
-When playing, `live.py` gives the same two: GO with a point 6 blocks along the
-planned way, BREAK once the block is within 5 blocks and in view.
+When playing, `live.py` gives the same three: GO with the furthest point of
+the planned way, up to 6 blocks on, that can be walked to in a straight line;
+WARP, with the item on the hotbar and 14 steps of way left, to the furthest
+point 6 to 10 blocks off with an open line to it; BREAK once the block is
+within 5 blocks and in view. With nothing to mine in sight it heads for a
+destination if it has one.
+
+`hka train --free` is the other way to teleport: no WARP command, the policy
+is given the carrot and where the walk is heading 20 blocks on, and clicking
+is its own call. Trained that way it walked and never clicked.
 
 Two rules the features follow:
 
@@ -77,8 +87,13 @@ broken next to what the player broke in the same 20 s, the distance walked,
 ticks spent against a wall, and how the camera moved (`turn`, `jitter`,
 `flips`) so it can be compared with a hand on a mouse.
 
-It is not the game: every block is a whole cube, nobody else is there, items
-do nothing. It shows whether the policy gets to a block and mines it, which
+`hka sim --travel 15` is the other benchmark: from where the next block the
+player mined was at least 15 blocks away, with the player's own route as the
+guide and nothing to mine on the way, does it get there, and how fast.
+
+It is not the game: nobody else is there and no item but the Aspect of the Void
+does anything. Blocks stand as high as their shape says (a layer of snow, a
+lower slab; stairs as their lower step) and are whole cubes otherwise. It shows whether the policy gets to a block and mines it, which
 offline accuracy cannot. What it cannot show is still only known from the game.
 
 ## Playing
@@ -105,15 +120,28 @@ there, and nothing here tries to make it look like anything else.
 Works: labels, extraction, training, the planner and sequencer, the simulator,
 and the loop that plays a checkpoint in the game.
 
-On 21 Nov 2026, from 5 hours of recordings, the best checkpoint broke 7.7
-blocks in 20 s of simulator against the player's 12.0 in the same 20 s (100
-held-out starts). BREAK is the stronger half: once a block is within reach it
-is on it in about 5 ticks. GO is the weaker one: given the player's own path
-it gets about 60% of the way in the same time and spends much of it against
-walls. In the game it has only been tried before these commands existed.
+On 21 Nov 2026, from 5 hours of recordings (103 held-out starts, 20 s each):
+
+| | Player | Policy |
+|---|---|---|
+| Blocks mined | 11.9 | 7.2 to 8.6 depending on the run |
+| Got to a block 15+ blocks away | always, in 6 s | 65 to 71%, in about 10 s |
+
+Three runs that differ only in their seed mined 7.0, 7.2 and 7.3, so a
+difference under half a block between two runs says nothing. BREAK is the
+stronger half: once a block is within reach it is on it in about 5 ticks.
+Getting there is the weaker one, and asking for teleports adds little to it
+yet (71% against 65% without). In the game the two-command policy mined 80
+gemstones in 2 minutes on its first long try.
+
+Things tried that did not help: hiding the policy's own motion, the carrot's
+distance, sampling the camera turn (it shakes; `--camera flow` flicks like the
+recordings but mines a quarter less), a vocabulary entry per block shape (7.2
+against 7.8 blocks).
 
 Not built yet:
 
-- Commands other than GO and BREAK (using an item, opening a corpse, entering a mineshaft).
-- Slabs, stairs, panes and fences in the planner: it sees whole cubes.
+- The destination when playing: it should come from the mod's path guide (`wp` events).
+- Commands for opening a corpse or entering a mineshaft.
+- Block shapes in the planner: it plans over whole cubes.
 - Correction rounds (take over when the policy goes wrong, train on the takeovers).
