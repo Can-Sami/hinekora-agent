@@ -128,7 +128,14 @@ class Sequencer:
         self.breaking = False
         if not self.way:
             return Goal(GO, tuple(middle.tolist()))  # no way known: head for it and let a new plan sort it out
-        self.progress, point = carrot(self.way, pos, self.progress, CARROT)
+        near, air = world.cube(*centre, NEAR + 2), world.open()
+
+        def straight(point: np.ndarray) -> bool:  # feet and head both have an open line to where they would be
+            cell = [int(v) for v in np.floor(point)]
+            return all(_in_sight(near, air, pos + (0.0, up + 0.5, 0.0), centre, (cell[0], cell[1] + up, cell[2]),
+                                 NEAR + 2) for up in (0, 1))  # fmt: skip
+
+        self.progress, point = carrot(self.way, pos, self.progress, CARROT, straight)
         if self.warp is None and self.can_warp and not self.rest and len(self.way) - self.progress >= WARP_MIN:
             self.warp, self.warping = self._landing(world, eye, centre), 0
         if self.warp is not None:
