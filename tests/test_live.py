@@ -3,6 +3,9 @@ import json
 import socket
 import threading
 
+import numpy as np
+import torch
+
 from hinekora_agent import features, labels
 from hinekora_agent.live import Decode, Live, Sequencer, block_names, load_policy, serve
 from hinekora_agent.session import read_ticks
@@ -80,3 +83,19 @@ def test_served_over_a_socket(session, tmp_path):
             stream.flush()
             reply = json.loads(stream.readline())
         assert set(reply) == {"keys", "slot", "yaw", "pitch", "goal"} and reply["goal"][0] == labels.BREAK
+
+
+def test_flow_keeps_a_turn_to_one_side_where_sampling_shakes(session, tmp_path):
+    policy, vocab = load_policy(_checkpoint(session, tmp_path))
+    unsure = torch.zeros(21)  # every turn as likely as any other
+
+    def turns(decode: Decode) -> np.ndarray:
+        live = Live(policy, vocab, block_names(["tungsten"]), 24.0, decode, seed=0)
+        return np.array([live._turn("yaw", unsure, 60.0) for _ in range(400)])
+
+    def flips(turn: np.ndarray) -> float:
+        return float((np.sign(turn[1:]) * np.sign(turn[:-1]) < 0).mean())
+
+    flow, sample = turns(Decode("flow", temperature=1.0, hold=0.9)), turns(Decode("sample", temperature=1.0))
+    assert flips(flow) < 0.2 < flips(sample)
+    assert np.abs(flow).max() <= 60 and (flow > 0).any() and (flow < 0).any()

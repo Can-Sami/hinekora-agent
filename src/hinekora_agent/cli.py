@@ -36,13 +36,18 @@ def main() -> None:
                        help="what to mine when the game does not say: tungsten (default), umber, glacite, "
                             "gemstone or a block id; repeatable")  # fmt: skip
     serve.add_argument("--port", type=int, default=25599)
+    serve.add_argument("--camera", default="mean", choices=("mean", "flow", "sample"),
+                       help="mean: steady and the most accurate; flow: flicks like the recordings, mines less")
+    serve.add_argument("--temperature", type=float, default=0.7)
+    serve.add_argument("--hold", type=float, default=0.8)
 
     sim = commands.add_parser("sim", help="let a checkpoint play the simulator from held-out moments of the recordings")
     sim.add_argument("--run", type=Path, required=True)
     sim.add_argument("--recordings", type=Path, default=DATA / "recordings")
     sim.add_argument("--ticks", type=int, default=600)
     sim.add_argument("--every", type=int, default=4, help="take every n-th possible start")
-    sim.add_argument("--camera", default="mean", choices=("sample", "mean", "mode", "ensemble"))
+    sim.add_argument("--camera", default="mean", choices=("sample", "mean", "mode", "flow", "ensemble"))
+    sim.add_argument("--hold", type=float, default=0.8)
     sim.add_argument("--temperature", type=float, default=0.7)
     sim.add_argument("--keys", default="sticky", choices=("threshold", "sample", "sticky"))
     sim.add_argument("--still", type=float, default=0.2)
@@ -69,7 +74,7 @@ def main() -> None:
 
         checkpoint = args.run / "policy.pt" if args.run.is_dir() else args.run
         policy, vocab = load_policy(checkpoint)
-        decode = Decode(args.camera, temperature=args.temperature, keys=args.keys, sharpen=args.sharpen,
+        decode = Decode(args.camera, temperature=args.temperature, hold=args.hold, keys=args.keys, sharpen=args.sharpen,
                         still=args.still)
         results = []
         for session in find_sessions(args.recordings):
@@ -84,7 +89,8 @@ def main() -> None:
         from .live import serve as play
 
         checkpoint = args.run / "policy.pt" if args.run.is_dir() else args.run
-        play(checkpoint, args.kind or ["tungsten"], args.port, Decode())
+        decode = Decode(args.camera, temperature=args.temperature, hold=args.hold)
+        play(checkpoint, args.kind or ["tungsten"], args.port, decode)
     else:
         from .model import Config
         from .train import Run
