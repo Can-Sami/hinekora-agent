@@ -72,3 +72,20 @@ def test_the_teleport_item_carries_the_player_ahead_until_something_is_in_the_wa
     held = _sim(pos=np.array([0.5, 65.0, 0.5]), pitch=25.0, slot=2)
     held.warp_slot = 2
     assert all("dig" not in held.tick({"keys": ["attack"]}) for _ in range(6))  # it does not mine
+
+
+def test_a_ramp_of_snow_is_walked_up_and_a_whole_block_is_not():
+    sim = _sim()
+    for step, z in enumerate(range(5, 12)):  # each a layer thicker than the last, then the block they lead up to
+        sim.world.set_block(8, 65, z, f"minecraft:snow[layers={step + 2}]")
+    for x in (7, 8, 9):
+        sim.world.set_block(x, 65, 12, "minecraft:snow_block")
+    lines = [sim.tick({"keys": ["fwd"]}) for _ in range(50)]
+    assert lines[-1]["p"][1] == 66.0 and lines[-1]["p"][2] > 12.0 and not any("hc" in line for line in lines)
+    sim = _sim()
+    sim.world.set_block(8, 65, 6, "minecraft:snow_block")
+    lines = [sim.tick({"keys": ["fwd"]}) for _ in range(40)]
+    assert lines[-1]["p"][1] == 65.0 and lines[-1]["p"][2] < 6.0 and "hc" in lines[-1]  # that takes a jump
+    sim.world.set_block(8, 65, 6, "minecraft:stone_slab[type=bottom]")
+    lines = [sim.tick({"keys": ["fwd"]}) for _ in range(20)]
+    assert lines[-1]["p"][2] > 6.3  # half a block: up and over

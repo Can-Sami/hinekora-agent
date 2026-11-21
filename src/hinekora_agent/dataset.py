@@ -9,7 +9,7 @@ import torch
 
 from .actions import PITCH_MAX, YAW_MAX, to_bin
 from .features import OBSERVATION
-from .world import AIR
+from .world import AIR, bare
 
 BLOCK_VOCAB = 256  # 0 air, 1 any block outside the vocabulary
 ITEM_VOCAB = 64  # 0 empty, 1 any item outside the vocabulary
@@ -40,7 +40,8 @@ def build_vocab(feature_dirs: list[Path]) -> dict[str, list[str]]:
 
 def _lookup(local: list[str], shared: list[str]) -> np.ndarray:
     index = {name: i for i, name in enumerate(shared)} | dict.fromkeys(AIR, 0)
-    return np.array([index.get(name, 1) for name in local], dtype=np.int64)
+    # a vocabulary from before block shapes were kept knows the plain id only
+    return np.array([index.get(name, index.get(bare(name), 1)) for name in local], dtype=np.int64)
 
 
 def load_session(folder: Path, vocab: dict[str, list[str]]) -> dict[str, np.ndarray]:

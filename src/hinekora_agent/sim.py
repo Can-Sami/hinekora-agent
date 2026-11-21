@@ -29,6 +29,7 @@ HALF, HEIGHT = 0.3, 1.8
 GRAVITY, DRAG = 0.08, 0.98
 SLIP = 0.6 * 0.91  # what is left of the speed after a tick on the ground
 REACH = 4.5
+STEP = 0.6  # blocks a walker goes up without jumping
 WARP_RANGE = 10.0  # blocks the Aspect of the Void carries, about what the recordings show
 WARP_LAG = 3  # ticks before the server answers the click, as in the recordings
 GONE = "minecraft:bedrock"  # what Hypixel leaves where an ore was
@@ -61,13 +62,22 @@ class Sim:
         self.broken = 0
         self.time = 0
 
-    def _solid(self, low: np.ndarray, high: np.ndarray) -> bool:
-        air = self.world.open()
+    def _top(self, low: np.ndarray, high: np.ndarray) -> float | None:
+        """The highest surface of any block reaching into the box, None if it is empty. A block stands as high in
+        its cell as its shape says: a layer of snow a little, a slab half."""
+        tall, top = self.world.height(), None
         spans = (range(int(np.floor(a)), int(np.floor(b)) + 1) for a, b in zip(low, high, strict=True))
-        return any(not air[self.world.block(*cell)] for cell in itertools.product(*spans))
+        for cell in itertools.product(*spans):
+            surface = cell[1] + tall[self.world.block(*cell)]
+            if surface > low[1] + 1e-9 and surface > cell[1]:
+                top = surface if top is None else max(top, surface)
+        return top
+
+    def _under(self, pos: np.ndarray) -> float | None:
+        return self._top(pos - (HALF, 0.0, HALF), pos + (HALF, HEIGHT, HALF) - 1e-9)
 
     def _blocked(self, pos: np.ndarray) -> bool:
-        return self._solid(pos - (HALF, 0.0, HALF), pos + (HALF, HEIGHT, HALF) - 1e-9)
+        return self._under(pos) is not None
 
     def _move(self) -> bool:
         """One tick of motion, an axis at a time; True if a wall stopped it."""
@@ -75,7 +85,8 @@ class Sim:
         for axis in (1, 0, 2):
             step = np.zeros(3)
             step[axis] = player.vel[axis]
-            if not self._blocked(player.pos + step):
+            surface = self._under(player.pos + step)
+            if surface is None:
                 player.pos = player.pos + step
                 if axis == 1:
                     player.on_ground = False
@@ -83,7 +94,13 @@ class Sim:
             if axis == 1:
                 player.on_ground = player.vel[1] < 0
                 if player.on_ground:
-                    player.pos[1] = np.floor(player.pos[1] + step[1]) + 1.0
+                    player.pos[1] = surface
+            elif player.on_ground and surface - player.pos[1] <= STEP and not self._blocked(
+                player.pos + step + (0.0, surface - player.pos[1], 0.0)
+            ):
+                player.pos = player.pos + step  # low enough to walk up: a slab, the next layer of snow
+                player.pos[1] = surface
+                continue
             else:
                 hit_wall = True  # stop flush against it, not a step short
                 edge = player.pos[axis] + step[axis] + np.sign(step[axis]) * HALF
