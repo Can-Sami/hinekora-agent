@@ -144,6 +144,7 @@ def train(run: Run, config: Config = Config()) -> dict[str, float]:  # noqa: B00
     if not folders:
         raise SystemExit(f"no extracted sessions under {run.features}; run `hka extract` first")
     vocab = build_vocab(folders)
+    vocab["commands"] = WARP  # the highest command it was trained on: playing gives it no other
     sessions = [load_session(folder, vocab) for folder in folders]
     if run.blind:
         vocab["blind"] = True  # travels with the checkpoint: playing has to hide the same things

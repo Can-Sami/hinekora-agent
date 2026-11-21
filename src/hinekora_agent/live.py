@@ -270,7 +270,8 @@ class Live:
         self.ticks += 1
         if "p" not in tick or extractor.state.screen:
             return IDLE
-        self.sequencer.can_warp = extractor.items.get(WARP_ITEM, -1) in extractor.state.hotbar
+        if self.vocab.get("commands", BREAK) >= WARP:  # an older policy has never been told to teleport
+            self.sequencer.can_warp = extractor.items.get(WARP_ITEM, -1) in extractor.state.hotbar
         goal = self.sequencer.goal(extractor.world, tick)
         row = extractor.observe(tick, goal)
         logits, self.memory = self.policy(self._tensors(row), self.memory)
