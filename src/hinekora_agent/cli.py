@@ -29,6 +29,7 @@ def main() -> None:
                        help="no teleport command: the policy is told where the walk is heading and chooses")
     train.add_argument("--blind", action="store_true", help="hide the player's own velocity, sprint and sneak")
     train.add_argument("--overfit", type=int, default=0, metavar="WINDOWS")
+    train.add_argument("--seed", type=int, default=0)
     train.add_argument("--device", default="auto")
     train.add_argument("--threads", type=int, default=4)
 
@@ -105,5 +106,6 @@ def main() -> None:
 
         run = Run(args.features, args.out, steps=args.steps, batch=args.batch, overfit=args.overfit,
                   eval_every=args.eval_every, lr=args.lr, change_weight=args.change_weight, blind=args.blind,
-                  free=args.free, keep_all=args.keep_all, device=args.device, threads=args.threads)  # fmt: skip
+                  free=args.free, seed=args.seed, keep_all=args.keep_all, device=args.device,
+                  threads=args.threads)  # fmt: skip
         fit(run, Config(hidden=args.hidden, far=True))
