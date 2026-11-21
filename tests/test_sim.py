@@ -55,3 +55,20 @@ def test_a_policy_plays_the_sim_from_a_recorded_moment(session, tmp_path):
     (result,) = list(rollouts(policy, vocab, [start], 40, speed=0.1))
     assert result["ticks"] == 40 and result["human_broken"] == 1 and result["break"] + result["go"] > 0
     assert mean([result, result])["rollouts"] == 2
+
+
+def test_the_teleport_item_carries_the_player_ahead_until_something_is_in_the_way():
+    sim = _sim(pos=np.array([8.5, 65.0, 2.5]), slot=2)
+    sim.warp_slot = 2
+    lines = [sim.tick({"keys": ["use"], "slot": 2}) for _ in range(4)]  # held down: one click
+    assert lines[2]["p"][2] == 2.5 and lines[3]["p"][::2] == [8.5, 12.5]  # the server answers three ticks on
+    assert lines[3]["ev"][-1]["k"] == "tp" and sim.warped == 1
+    sim.world.set_block(8, 66, 15, "minecraft:stone")
+    sim.tick({"keys": []})
+    lines = [sim.tick({"keys": ["use"]}) for _ in range(4)]
+    assert lines[3]["p"][::2] == [8.5, 14.5]  # stopped short of the block at eye height
+    other = _sim()
+    assert [other.tick({"keys": ["use"]}) for _ in range(5)][-1]["p"][2] == 2.5  # another item: nothing
+    held = _sim(pos=np.array([0.5, 65.0, 0.5]), pitch=25.0, slot=2)
+    held.warp_slot = 2
+    assert all("dig" not in held.tick({"keys": ["attack"]}) for _ in range(6))  # it does not mine

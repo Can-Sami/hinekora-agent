@@ -15,11 +15,11 @@ import numpy as np
 
 from . import geometry as geo
 from .actions import KEYS
-from .labels import BREAK, Goal, find_breaks, find_goals, slim
+from .labels import BREAK, GO, WARP, Goal, find_breaks, find_goals, find_warps, slim
 from .session import load_meta, read_ticks
 from .world import World
 
-VERSION = 4  # 3: a GO or BREAK command every tick; 4: GO looks two seconds ahead, not ten
+VERSION = 5  # 4: GO looks two seconds ahead, not ten; 5: WARP, the teleports
 RADIUS = 16  # the cube everything below is read from
 GRID_Y = (-4, 7)  # rows from the feet block: 4 below to 6 above
 GRID_HALF = 7
@@ -165,11 +165,12 @@ class Extractor:
         }  # fmt: skip
 
     def _goal(self, goal: Goal | None, pos, eye, yaw: float, pitch: float) -> tuple[np.ndarray, int]:
-        """Where the goal is from the player: from the eye to a block, from the feet to a place."""
+        """Where the goal is from the player: from the eye to a block or to where a teleport lands, from the
+        feet to a place to walk to."""
         row = np.zeros(GOAL_DIM, dtype=np.float32)
         if goal is None:
             return row, 0
-        ego = geo.to_ego(np.array(goal.point) - (eye if goal.command == BREAK else pos), yaw)
+        ego = geo.to_ego(np.array(goal.point) - (pos if goal.command == GO else eye), yaw)
         distance = float(np.linalg.norm(ego))
         bearing = np.arctan2(ego[0], ego[2])
         rise = -np.degrees(np.arctan2(ego[1], np.hypot(ego[0], ego[2])))
@@ -287,7 +288,8 @@ def extract(session: Path, out: Path) -> dict:
     meta = load_meta(session)
     kept = slim(read_ticks(session))
     breaks = find_breaks(kept)
-    goals = find_goals(kept, breaks)
+    warps = find_warps(kept)
+    goals = find_goals(kept, breaks, warps)
     del kept
     extractor = Extractor(float(meta.get("sampling", {}).get("entityRadius", 24.0)))
     for index, tick in enumerate(read_ticks(session)):
@@ -302,7 +304,8 @@ def extract(session: Path, out: Path) -> dict:
     }  # fmt: skip
     (out / "names.json").write_text(json.dumps(names))
     return {"session": session.name, "rows": int(len(arrays["valid"])), "usable": int(arrays["valid"].sum()),
-            "breaks": len(breaks), "breaking": int((arrays["goal_type"][arrays["valid"]] == BREAK).sum())}  # fmt: skip
+            "breaks": len(breaks), "breaking": int((arrays["goal_type"][arrays["valid"]] == BREAK).sum()),
+            "warps": len(warps), "warping": int((arrays["goal_type"][arrays["valid"]] == WARP).sum())}  # fmt: skip
 
 
 def _align(rows: dict[str, list]) -> dict[str, np.ndarray]:

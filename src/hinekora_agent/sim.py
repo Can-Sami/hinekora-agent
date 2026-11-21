@@ -19,7 +19,7 @@ import numpy as np
 from . import geometry as geo
 from .dataset import MINUTE, VAL_EVERY
 from .features import Extractor
-from .labels import find_breaks, slim
+from .labels import WARP_ITEM, find_breaks, slim
 from .live import ALIASES, WARM_UP, Decode, Live
 from .model import Policy
 from .session import load_meta, read_ticks
@@ -29,6 +29,8 @@ HALF, HEIGHT = 0.3, 1.8
 GRAVITY, DRAG = 0.08, 0.98
 SLIP = 0.6 * 0.91  # what is left of the speed after a tick on the ground
 REACH = 4.5
+WARP_RANGE = 10.0  # blocks the Aspect of the Void carries, about what the recordings show
+WARP_LAG = 3  # ticks before the server answers the click, as in the recordings
 GONE = "minecraft:bedrock"  # what Hypixel leaves where an ore was
 LEAD = 20  # real ticks the policy watches before it takes over
 
@@ -45,8 +47,12 @@ class Player:
 
 class Sim:
     def __init__(self, world: World, player: Player, breakable: tuple[str, ...], speed: float = 0.1,
-                 break_ticks: int = 15) -> None:  # fmt: skip
+                 break_ticks: int = 15, warp_slot: int = -1) -> None:  # fmt: skip
         self.world, self.player, self.breakable = world, player, set(breakable)
+        self.warp_slot = warp_slot  # the hotbar slot of the teleport item, -1 without one
+        self.warp_at = -1
+        self.use_down = False
+        self.warped = 0
         self.speed, self.break_ticks = speed, break_ticks
         self.digging: tuple[int, int, int] | None = None
         self.hits = 0
@@ -94,6 +100,26 @@ class Sim:
                 return {"b": list(cell), "id": self.world.names[block], "f": "north", "d": round(float(distance), 2)}
         return None
 
+    def _warp(self) -> list[float] | None:
+        """The teleport: straight ahead from the eye until something solid or the item's range, feet on the
+        middle of the last cell with room for a player. None if that is where they already are."""
+        player, air = self.player, self.world.open()
+        eye = player.pos + (0.0, geo.EYE, 0.0)
+        heading = geo.direction(np.array(player.yaw), np.array(player.pitch))
+        landing = None
+        for distance in np.arange(0.25, WARP_RANGE + 0.01, 0.25):
+            cell = [int(v) for v in np.floor(eye + heading * distance)]
+            if not air[self.world.block(*cell)]:
+                break
+            if air[self.world.block(cell[0], cell[1] + 1, cell[2])]:
+                landing = cell
+        if landing is None or landing == [int(v) for v in np.floor(player.pos)]:
+            return None
+        player.pos = np.array(landing, dtype=np.float64) + (0.5, 0.0, 0.5)
+        player.vel = np.zeros(3)
+        self.warped += 1
+        return [float(v) for v in player.pos]
+
     def tick(self, action: dict) -> dict:
         """Plays one tick with the given keys, turn and slot; returns the recorder line for it."""
         player, keys = self.player, set(action.get("keys", ()))
@@ -102,6 +128,11 @@ class Sim:
         player.yaw += action.get("yaw", 0.0)
         player.pitch = float(np.clip(player.pitch + action.get("pitch", 0.0), -90.0, 90.0))
         player.slot = action.get("slot", player.slot)
+        if "use" in keys and not self.use_down and player.slot == self.warp_slot and self.warp_at < self.time:
+            self.warp_at = self.time + WARP_LAG
+        self.use_down = "use" in keys
+        if self.warp_at == self.time and (landed := self._warp()):
+            events.append({"k": "tp", "p": landed, "from": [0, 0, 0], "yaw": player.yaw, "pitch": player.pitch})
         sneak = "sneak" in keys
         forward = ("fwd" in keys) - ("back" in keys)
         strafe = ("left" in keys) - ("right" in keys)
@@ -129,7 +160,8 @@ class Sim:
         line |= {name: True for name, on in (("spr", sprint), ("snk", sneak), ("hc", hit_wall)) if on}
         if look:
             line["look"] = look
-        target = tuple(look["b"]) if look and "attack" in keys and look["id"] in self.breakable else None
+        mining = "attack" in keys and player.slot != self.warp_slot  # the teleport item digs nothing
+        target = tuple(look["b"]) if look and mining and look["id"] in self.breakable else None
         if target != self.digging:
             if self.digging is not None:
                 events.append({"k": "brk", "e": 0, "b": list(self.digging), "s": 10})
@@ -209,7 +241,9 @@ def _play(live: Live, tick: dict, start: Start, ticks: int, speed: float, break_
     live.ticks = max(live.ticks, WARM_UP)
     world = live.extractor.world  # shared: the sim changes it and tells the policy through "blk" events too
     player = Player(np.array(tick["p"], dtype=np.float64), *tick["r"], slot=tick.get("slot", 0))
-    sim = Sim(world, player, start.kinds, speed, break_ticks)
+    hotbar = live.extractor.state.hotbar
+    item = live.extractor.items.get(WARP_ITEM, -1)
+    sim = Sim(world, player, start.kinds, speed, break_ticks, hotbar.index(item) if item in hotbar else -1)
     action = {"keys": [], "yaw": 0.0, "pitch": 0.0}
     trace = {"pos": [], "yaw": [], "pitch": [], "command": [], "keys": [], "on_goal": [], "wall": []}
     for _ in range(ticks):
@@ -226,7 +260,7 @@ def _play(live: Live, tick: dict, start: Start, ticks: int, speed: float, break_
         trace["keys"].append(action["keys"])
         trace["on_goal"].append(bool(block and line.get("look", {}).get("b") == list(block)))
         trace["wall"].append("hc" in line)
-    return summarise(trace) | {"broken": sim.broken, "human_broken": start.human_broken,
+    return summarise(trace) | {"warped": sim.warped, "broken": sim.broken, "human_broken": start.human_broken,
                                "session": start.session.name, "start": start.tick}  # fmt: skip
 
 
@@ -236,7 +270,8 @@ def summarise(trace: dict) -> dict:
     pressed = {key: sum(key in keys for keys in trace["keys"]) for key in ("fwd", "jump", "attack", "sneak", "sprint")}
     return {
         "ticks": len(command), "go": int((command == 1).sum()), "break": int((command == 2).sum()),
-        "idle": int((command == 0).sum()), "walked": round(float(steps.sum()), 1),
+        "warp": int((command == 3).sum()),
+        "idle": int((command == 0).sum()), "walked": round(float(steps[steps < 3].sum()), 1),
         "wall": int(np.sum(trace["wall"])), "on_goal": int(np.sum(trace["on_goal"])),
         "turn": round(float(np.abs(yaw).mean()), 2),  # degrees a tick
         "jitter": round(float(np.abs(np.diff(yaw)).mean()), 2),  # how much the turn changes tick to tick

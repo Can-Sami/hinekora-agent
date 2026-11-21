@@ -20,7 +20,7 @@ from . import geometry as geo
 from .actions import KEYS, PITCH_MAX, YAW_MAX, bin_centres
 from .dataset import BLOCK_KEYS, MOTION, _lookup
 from .features import NEIGHBOURS, OBSERVATION, SHAPES, Extractor, _in_sight
-from .labels import BREAK, CARROT, GO, REACH, Goal
+from .labels import BREAK, CARROT, GO, REACH, WARP, WARP_ITEM, WARP_JUMP, Goal
 from .model import Config, Policy
 from .plan import Ground, carrot
 from .world import World
@@ -33,6 +33,10 @@ PATIENCE = 200  # ticks on one block, walking or mining, before trying another
 ASTRAY = 60  # ticks of BREAK without the crosshair on the block before trying another
 REPLAN = 40  # ticks between plans for the same block: other players change the world too
 RETRY = 10  # ticks between looks around while there is nothing to mine
+WARP_MIN = 14  # steps of the way left before a teleport is worth taking the item out for
+WARP_NEAR, WARP_FAR = 6.0, 10.0  # blocks from the eye a teleport is aimed at; the item carries about ten
+WARP_PATIENCE = 40  # ticks to get one done
+WARP_REST = 100  # ticks without one after one that did not happen
 NEAR = 6  # blocks each way that matter for whether a block in reach is in view
 SLOW = 0.05  # seconds a reply may take before it is logged; the game gives up after 0.1
 COLOURS = ("white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan",
@@ -87,12 +91,19 @@ class Sequencer:
         self.mined = 0
         self.breaking = False  # BREAK has been given for this block; it stays BREAK while in reach
         self.astray = 0  # ticks of BREAK in a row with the crosshair somewhere else
+        self.can_warp = False  # the teleport item is on the hotbar
+        self.warp: tuple[float, float, float] | None = None  # where the teleport under way should land
+        self.warping = 0  # ticks on it
+        self.rest = 0  # ticks until the next one may be tried
+        self.warps = 0
+        self.last: np.ndarray | None = None  # where the player was a tick ago
 
     def goal(self, world: World, tick: dict) -> Goal | None:
         pos = np.array(tick["p"], dtype=np.float64)
         eye = pos + (0.0, geo.EYE_SNEAKING if tick.get("snk") else geo.EYE, 0.0)
         centre = np.floor(pos).astype(int)
         self.avoid = {block: left - 1 for block, left in self.avoid.items() if left > 1}
+        self._warped(pos)
         self.age += 1
         self.planned += 1
         if self.block is not None and world.names[world.block(*self.block)] != self.kind:
@@ -117,7 +128,34 @@ class Sequencer:
         if not self.way:
             return Goal(GO, tuple(middle.tolist()))  # no way known: head for it and let a new plan sort it out
         self.progress, point = carrot(self.way, pos, self.progress, CARROT)
+        if self.warp is None and self.can_warp and not self.rest and len(self.way) - self.progress >= WARP_MIN:
+            self.warp, self.warping = self._landing(world, eye, centre), 0
+        if self.warp is not None:
+            return Goal(WARP, self.warp)
         return Goal(GO, tuple(point.tolist()))
+
+    def _warped(self, pos: np.ndarray) -> None:
+        """Keeps track of a teleport under way: done once the player is suddenly elsewhere, dropped if it drags on."""
+        jumped = self.last is not None and np.linalg.norm(pos - self.last) > WARP_JUMP
+        self.last, self.rest = pos, max(self.rest - 1, 0)
+        if jumped:
+            self.warps += self.warp is not None
+            self.warp, self.planned = None, REPLAN  # wherever that was, the way from here is a new one
+        elif self.warp is not None:
+            self.warping += 1
+            if self.warping > WARP_PATIENCE or self.breaking:
+                self.warp, self.rest = None, WARP_REST
+
+    def _landing(self, world: World, eye, centre) -> tuple[float, float, float] | None:
+        """The furthest place along the way that a teleport from here would reach in a straight, open line."""
+        cube, air = world.cube(*centre, SIGHT), world.open()
+        for point in self.way[:self.progress:-1]:
+            if WARP_NEAR <= np.linalg.norm(point - eye) <= WARP_FAR:
+                feet = tuple(int(v) for v in np.floor(point))
+                head = (feet[0], feet[1] + 1, feet[2])
+                if all(_in_sight(cube, air, eye, centre, cell, SIGHT) for cell in (feet, head)):
+                    return tuple(point.tolist())
+        return None
 
     def _follow(self, world: World, tick: dict) -> None:
         """If the policy is mining another wanted block, that one is the goal now: the plan follows the hands."""
@@ -151,6 +189,8 @@ class Sequencer:
             walks = ((block, self._way(ground, cube, air, start, block, centre)) for block in ahead)
             found = next(((block, way) for block, way in walks if way is not None), (None, []))
         block, self.way = found
+        if block != self.block:
+            self.warp = None  # that teleport was on the way to the other one
         if block != self.block and block is not None:
             self.kind, self.age = world.names[world.block(*block)], 0
         self.block, self.progress, self.planned = block, 0, 0
@@ -229,6 +269,7 @@ class Live:
         self.ticks += 1
         if "p" not in tick or extractor.state.screen:
             return IDLE
+        self.sequencer.can_warp = extractor.items.get(WARP_ITEM, -1) in extractor.state.hotbar
         goal = self.sequencer.goal(extractor.world, tick)
         row = extractor.observe(tick, goal)
         logits, self.memory = self.policy(self._tensors(row), self.memory)

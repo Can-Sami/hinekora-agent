@@ -80,3 +80,23 @@ def test_a_walk_aims_a_few_blocks_ahead_and_ends_where_the_player_stops_or_start
     gap[30]["ev"] = [{"k": "world"}]
     assert find_goals(gap, [])[25].point[2] == gap[29]["p"][2]  # never into the next world
     assert find_goals([{"ev": []}, *_walk(3, 0.2)], [])[0] is None  # no player, no goal
+
+
+def test_a_teleport_is_its_own_command_and_no_walk_aims_across_it():
+    void = {"k": "held", "v": {"sb": "ASPECT_OF_THE_VOID", "name": "Aspect of the Void"}}
+    ticks = [{"p": [0.5, 65.0, 0.5 + 0.2 * t], "ev": [], "km": []} for t in range(60)]
+    ticks += [{"p": [0.5, 65.0, 22.5 + 0.2 * t], "ev": [], "km": []} for t in range(40)]  # ten blocks on at tick 60
+    ticks[50]["ev"] = [void]
+    ticks[57]["km"] = ["use"]  # the server answers three ticks later
+    ticks[80]["km"] = ["use"]  # a click that moved nobody
+    kept = labels.slim(ticks)
+    warps = labels.find_warps(kept)
+    assert warps == [labels.Warp(57, 60)]
+    goals = find_goals(kept, [], warps)
+    assert [g.command for g in goals[36:38]] == [labels.GO, labels.WARP]  # twenty ticks before the click
+    assert all(g.command == labels.WARP and g.point == (0.5, 65.0, 22.5) for g in goals[37:60])
+    assert goals[60].command == labels.GO
+    assert goals[20].point[2] == ticks[37]["p"][2]  # the walk before it ends where the teleport began
+
+    drill = labels.slim([t | {"ev": [e for e in t["ev"] if e is not void]} for t in ticks])
+    assert labels.find_warps(drill) == []  # the same jump with another item in hand is not one

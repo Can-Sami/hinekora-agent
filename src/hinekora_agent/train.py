@@ -12,7 +12,7 @@ from torch.nn import functional as fn
 from .actions import PITCH_MAX, YAW_MAX, bin_centres, from_bin
 from .dataset import MOTION, Windows, build_vocab, load_session, windows
 from .features import OBSERVATION
-from .labels import BREAK, GO
+from .labels import BREAK, GO, WARP
 from .model import Config, Policy
 
 WEIGHTS = {"keys": 1.0, "slot": 0.5, "yaw": 1.0, "pitch": 1.0}
@@ -105,7 +105,8 @@ def evaluate(policy: Policy, data: Windows, device: torch.device, batch: int = 1
     tilting = np.abs(c["pitch_true"]) > TURN
     share = lambda ok, where: float(ok[where].mean()) if where.any() else 0.0  # noqa: E731
     by_command = {}
-    for name, code in (("go", GO), ("break", BREAK)):  # the same numbers per command: one can hide the other
+    # the same numbers per command: one can hide the other
+    for name, code in (("go", GO), ("break", BREAK), ("warp", WARP)):
         ticks, cam_ticks = c["command"] == code, c["command_cam"] == code
         by_command |= {
             f"{name}_key_change_acc": share(c["keys"] == c["keys_true"], key_changed & ticks[:, None]),
