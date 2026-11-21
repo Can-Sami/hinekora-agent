@@ -52,9 +52,13 @@ def losses(logits: dict[str, torch.Tensor], batch: dict[str, torch.Tensor],
     # a held key is right most ticks just by staying held; the ticks that take skill are the changes
     before = torch.cat([batch["prev_keys"][:, :, None], batch["keys"][:, :, :-1]], 2)
     weight = (1.0 + (change_weight - 1.0) * (batch["keys"] != before))[mask]
+    # the same for the hotbar: a switch is one tick in hundreds, and the tick that takes the teleport item out
+    slot = fn.cross_entropy(logits["slot"][mask], batch["slot"][mask], reduction="none")
+    held = torch.cat([batch["prev_slot"][:, :, None], batch["slot"][:, :, :-1]], 2)
+    switch = (1.0 + (change_weight - 1.0) * (batch["slot"] != held))[mask]
     return {
         "keys": (keys[mask] * weight).sum() / weight.sum(),
-        "slot": fn.cross_entropy(logits["slot"][mask], batch["slot"][mask]),
+        "slot": (slot * switch).sum() / switch.sum(),
         "yaw": fn.cross_entropy(logits["yaw"][cam], batch["yaw"][cam]),
         "pitch": fn.cross_entropy(logits["pitch"][cam], batch["pitch"][cam]),
     }

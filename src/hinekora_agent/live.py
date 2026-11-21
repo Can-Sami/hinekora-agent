@@ -74,6 +74,7 @@ class Decode:
     # policy gives it under one half. "sample" draws every tick, "threshold" presses at one half
     keys: str = "sticky"
     sharpen: float = 1.5  # p^a / (p^a + (1-p)^a) before the draw
+    switch: float = 0.3  # the chance another hotbar slot needs to be taken
 
 
 class Sequencer:
@@ -282,7 +283,7 @@ class Live:
             self.plans = [plan, *self.plans][: self.decode.ensemble]
         return {
             "keys": self._keys(first["keys"]),
-            "slot": int(first["slot"].argmax()),
+            "slot": self._slot(first["slot"], tick.get("slot", 0)),
             "yaw": self._turn("yaw", first["yaw"], YAW_MAX),
             "pitch": self._turn("pitch", first["pitch"], PITCH_MAX),
             "goal": [goal.command, *(round(v, 2) for v in goal.point)] if goal else None,
@@ -299,6 +300,14 @@ class Live:
             down = torch.where(self.down, logits > 0, down)
         self.down = down
         return [key for key, is_down in zip(KEYS, down.tolist(), strict=True) if is_down]
+
+    def _slot(self, logits: torch.Tensor, held: int) -> int:
+        """The slot in hand unless another is likely enough. A switch is right on one tick of many that
+        would do, so the policy never gives one better than even odds on the tick itself."""
+        chance = torch.softmax(logits, -1)
+        chance[held] = 0.0
+        other = int(chance.argmax())
+        return other if float(chance[other]) >= self.decode.switch else held
 
     def _steady(self, turn: float) -> float:
         return round(turn, 3) if abs(turn) >= self.decode.still else 0.0

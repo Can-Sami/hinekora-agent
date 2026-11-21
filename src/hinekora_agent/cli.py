@@ -51,6 +51,7 @@ def main() -> None:
     sim.add_argument("--temperature", type=float, default=0.7)
     sim.add_argument("--keys", default="sticky", choices=("threshold", "sample", "sticky"))
     sim.add_argument("--still", type=float, default=0.2)
+    sim.add_argument("--switch", type=float, default=0.3)
     sim.add_argument("--sharpen", type=float, default=1.5)
     sim.add_argument("--out", type=Path, help="write every rollout as a JSON line here")
 
@@ -74,8 +75,8 @@ def main() -> None:
 
         checkpoint = args.run / "policy.pt" if args.run.is_dir() else args.run
         policy, vocab = load_policy(checkpoint)
-        decode = Decode(args.camera, temperature=args.temperature, hold=args.hold, keys=args.keys, sharpen=args.sharpen,
-                        still=args.still)
+        decode = Decode(args.camera, temperature=args.temperature, hold=args.hold, switch=args.switch,
+                        keys=args.keys, sharpen=args.sharpen, still=args.still)  # fmt: skip
         results = []
         for session in find_sessions(args.recordings):
             for result in rollouts(policy, vocab, find_starts(session, args.ticks, args.every), args.ticks, decode):
