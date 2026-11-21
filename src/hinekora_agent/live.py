@@ -33,6 +33,7 @@ ASTRAY = 60  # ticks of BREAK without the crosshair on the block before trying a
 REPLAN = 40  # ticks between plans for the same block: other players change the world too
 RETRY = 10  # ticks between looks around while there is nothing to mine
 NEAR = 6  # blocks each way that matter for whether a block in reach is in view
+SLOW = 0.05  # seconds a reply may take before it is logged; the game gives up after 0.1
 COLOURS = ("white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan",
            "purple", "blue", "brown", "green", "red", "black")  # fmt: skip
 ALIASES = {
@@ -333,6 +334,8 @@ def _play(stream, policy: Policy, vocab: dict, kinds: list[str], decode: Decode)
             stream.flush()
             took = time.perf_counter() - started
             spent, slowest = spent + took, max(slowest, took)
+            if took > SLOW:
+                print(f"tick {live.ticks} took {took * 1000:.0f} ms", flush=True)
             if live.ticks % 200 == 0:
                 pace = f"{spent / 200 * 1000:.1f} ms a tick, slowest {slowest * 1000:.0f} ms"
                 print(f"tick {live.ticks}  {pace}  mined {live.sequencer.mined}  goal {reply.get('goal')}  "
