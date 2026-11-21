@@ -29,6 +29,7 @@ class Run:
     lr: float = 3e-4
     change_weight: float = 4.0  # how much more a key going down or up counts than a key staying as it was
     keep_all: bool = False  # also write step-N.pt at every check, to choose between them by playing the sim
+    free: bool = False  # no WARP command: the goal and where the walk is heading, the teleport is the policy's call
     blind: bool = False  # hide the player's own motion, so "keep doing what I was doing" cannot be read off it
     eval_every: int = 0  # steps between held-out checks; the best one is the checkpoint kept
     overfit: int = 0  # train and test on this many windows: proves the wiring, nothing else
@@ -144,8 +145,15 @@ def train(run: Run, config: Config = Config()) -> dict[str, float]:  # noqa: B00
     if not folders:
         raise SystemExit(f"no extracted sessions under {run.features}; run `hka extract` first")
     vocab = build_vocab(folders)
-    vocab["commands"] = WARP  # the highest command it was trained on: playing gives it no other
+    vocab["commands"] = BREAK if run.free else WARP  # the highest command it was trained on: playing gives no other
+    vocab["free"] = run.free
     sessions = [load_session(folder, vocab) for folder in folders]
+    for arrays in sessions:
+        free_goal, free_type = arrays.pop("free_goal"), arrays.pop("free_type")
+        if run.free:
+            arrays["goal"], arrays["goal_type"] = free_goal, free_type
+        else:
+            arrays["far"] = np.zeros_like(arrays["far"])  # told what to do each tick, it is not told where to
     if run.blind:
         vocab["blind"] = True  # travels with the checkpoint: playing has to hide the same things
         for arrays in sessions:

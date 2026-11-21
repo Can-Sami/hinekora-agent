@@ -25,6 +25,8 @@ def main() -> None:
     train.add_argument("--lr", type=float, default=3e-4)
     train.add_argument("--change-weight", type=float, default=4.0, help="weight of ticks where a key changes")
     train.add_argument("--keep-all", action="store_true", help="also keep a checkpoint from every check")
+    train.add_argument("--free", action="store_true",
+                       help="no teleport command: the policy is told where the walk is heading and chooses")
     train.add_argument("--blind", action="store_true", help="hide the player's own velocity, sprint and sneak")
     train.add_argument("--overfit", type=int, default=0, metavar="WINDOWS")
     train.add_argument("--device", default="auto")
@@ -103,5 +105,5 @@ def main() -> None:
 
         run = Run(args.features, args.out, steps=args.steps, batch=args.batch, overfit=args.overfit,
                   eval_every=args.eval_every, lr=args.lr, change_weight=args.change_weight, blind=args.blind,
-                  keep_all=args.keep_all, device=args.device, threads=args.threads)  # fmt: skip
-        fit(run, Config(hidden=args.hidden))
+                  free=args.free, keep_all=args.keep_all, device=args.device, threads=args.threads)  # fmt: skip
+        fit(run, Config(hidden=args.hidden, far=True))

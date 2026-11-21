@@ -20,7 +20,7 @@ from . import geometry as geo
 from .actions import KEYS, PITCH_MAX, YAW_MAX, bin_centres
 from .dataset import BLOCK_KEYS, MOTION, _lookup
 from .features import NEIGHBOURS, OBSERVATION, SHAPES, Extractor, _in_sight
-from .labels import BREAK, CARROT, GO, REACH, WARP, WARP_ITEM, WARP_JUMP, Goal
+from .labels import BREAK, CARROT, FAR, GO, REACH, WARP, WARP_ITEM, WARP_JUMP, Goal
 from .model import Config, Policy
 from .plan import Ground, carrot
 from .world import World
@@ -99,8 +99,19 @@ class Sequencer:
         self.rest = 0  # ticks until the next one may be tried
         self.warps = 0
         self.last: np.ndarray | None = None  # where the player was a tick ago
+        self.far: tuple[float, float, float] | None = None
 
     def goal(self, world: World, tick: dict) -> Goal | None:
+        """The command for this tick. `far` is then where the walk is heading: further down the way, or the goal."""
+        self.far = None
+        goal = self._goal(world, tick)
+        if goal.command == BREAK:
+            self.far = None
+        elif self.far is None:
+            self.far = goal.point
+        return goal
+
+    def _goal(self, world: World, tick: dict) -> Goal:
         pos = np.array(tick["p"], dtype=np.float64)
         eye = pos + (0.0, geo.EYE_SNEAKING if tick.get("snk") else geo.EYE, 0.0)
         centre = np.floor(pos).astype(int)
@@ -143,6 +154,7 @@ class Sequencer:
                                  NEAR + 2) for up in (0, 1))  # fmt: skip
 
         self.progress, point = carrot(self.way, pos, self.progress, CARROT, straight)
+        self.far = tuple(carrot(self.way, pos, self.progress, FAR)[1].tolist())
         if self.warp is None and self.can_warp and not self.rest and len(self.way) - self.progress >= WARP_MIN:
             self.warp, self.warping = self._landing(world, eye, centre), 0
         if self.warp is not None:
@@ -300,7 +312,7 @@ class Live:
         if self.vocab.get("commands", BREAK) >= WARP:  # an older policy has never been told to teleport
             self.sequencer.can_warp = extractor.items.get(WARP_ITEM, -1) in extractor.state.hotbar
         goal = self.sequencer.goal(extractor.world, tick)
-        row = extractor.observe(tick, goal)
+        row = extractor.observe(tick, goal, self.sequencer.far if self.vocab.get("free") else None)
         logits, self.memory = self.policy(self._tensors(row), self.memory)
         if self.ticks <= WARM_UP:
             return IDLE | {"slot": tick.get("slot", 0)}

@@ -25,6 +25,8 @@ REACH = 5.0  # blocks from the eye to the block's centre
 BREAK_LEAD = 100  # ticks: a BREAK starts at most this long before the block goes
 CARROT = 6.0  # blocks ahead along the player's own path
 CARROT_TICKS = 40  # two seconds: a player who waits and then walks is waiting now, not walking
+FAR = 20.0  # blocks: where the walk is heading beyond the carrot, teleports and all
+FAR_TICKS = 100
 
 
 @dataclass(frozen=True)
@@ -156,8 +158,27 @@ def find_goals(ticks: list[dict], breaks: list[Break], warps: list[Warp] = ()) -
     return goals
 
 
-def _carrots(pos: np.ndarray, here: np.ndarray, episode: np.ndarray, breaking: np.ndarray) -> np.ndarray:
-    """Per tick, the later tick whose position is the goal: the first one CARROT blocks away, or where
+def find_far(ticks: list[dict], goals: list[Goal | None]) -> list[tuple[float, float, float] | None]:
+    """Per tick of a walk, where the player was `FAR` blocks on or five seconds later, whichever came first,
+    however they got there. With this beside the carrot, walking or teleporting is the policy's to choose."""
+    count = len(ticks)
+    pos = np.full((count, 3), np.nan)
+    episode = np.zeros(count, dtype=np.int64)
+    current = 0
+    for index, tick in enumerate(ticks):
+        current += sum(event["k"] in ("world", "gap") for event in tick["ev"])
+        episode[index] = current
+        if "p" in tick:
+            pos[index] = tick["p"]
+    here = ~np.isnan(pos[:, 0])
+    mining = np.array([goal is not None and goal.command == BREAK for goal in goals])
+    target = _carrots(pos, here, episode, mining, FAR, FAR_TICKS)
+    return [tuple(pos[target[i]].tolist()) if here[i] and not mining[i] else None for i in range(count)]
+
+
+def _carrots(pos: np.ndarray, here: np.ndarray, episode: np.ndarray, breaking: np.ndarray,
+             distance: float = CARROT, within: int = CARROT_TICKS) -> np.ndarray:  # fmt: skip
+    """Per tick, the later tick whose position is the goal: the first one `distance` blocks away, or where
     the walk ends sooner (the player stops, starts on a block, or the episode is over)."""
     count = len(pos)
     index = np.arange(count)
@@ -168,12 +189,12 @@ def _carrots(pos: np.ndarray, here: np.ndarray, episode: np.ndarray, breaking: n
             end = i
         elif breaking[i + 1] and not breaking[i]:
             end = i + 1  # where the player stood to mine is where this walk was going
-        limit[i] = min(end, i + CARROT_TICKS)
+        limit[i] = min(end, i + within)
     target, found = limit.copy(), np.zeros(count, dtype=bool)
     with np.errstate(invalid="ignore"):
-        for ahead in range(1, CARROT_TICKS + 1):
+        for ahead in range(1, within + 1):
             later = np.minimum(index + ahead, count - 1)
-            far = ~found & (index + ahead <= limit) & (np.linalg.norm(pos[later] - pos, axis=1) >= CARROT)
+            far = ~found & (index + ahead <= limit) & (np.linalg.norm(pos[later] - pos, axis=1) >= distance)
             target[far] = later[far]
             found |= far
     return target

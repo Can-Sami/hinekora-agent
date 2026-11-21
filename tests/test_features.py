@@ -100,3 +100,18 @@ def test_a_teleport_is_its_own_command_and_no_walk_aims_across_it():
 
     drill = labels.slim([t | {"ev": [e for e in t["ev"] if e is not void]} for t in ticks])
     assert labels.find_warps(drill) == []  # the same jump with another item in hand is not one
+
+
+def test_the_far_goal_looks_past_a_teleport_and_stops_where_mining_starts():
+    void = {"k": "held", "v": {"sb": "ASPECT_OF_THE_VOID", "name": "Aspect of the Void"}}
+    ticks = [{"p": [0.5, 65.0, 0.5 + 0.2 * t], "ev": [], "km": []} for t in range(60)]
+    ticks += [{"p": [0.5, 65.0, 22.5 + 0.2 * t], "ev": [], "km": []} for t in range(40)]
+    ticks[50]["ev"], ticks[57]["km"] = [void], ["use"]
+    kept = labels.slim(ticks)
+    free = find_goals(kept, [])
+    assert free[57].command == labels.GO and free[57].point[2] == 22.5  # no WARP: the carrot is over the jump
+    far = labels.find_far(kept, free)
+    assert far[0][2] == 22.5 and far[57][2] == ticks[99]["p"][2]  # twenty blocks on; or where the walk ends
+    mined = labels.Break(99, (0, 66, 30), "minecraft:stone")
+    stop = labels.find_far(kept, find_goals(kept, [mined]))
+    assert stop[98] is None and stop[60][2] < 27.0  # not while mining, and no further than where it began
