@@ -105,9 +105,7 @@ class Sequencer:
         """The command for this tick. `far` is then where the walk is heading: further down the way, or the goal."""
         self.far = None
         goal = self._goal(world, tick)
-        if goal.command == BREAK:
-            self.far = None
-        elif self.far is None:
+        if self.far is None and goal.command != BREAK:  # mining heads nowhere; a walk with no way heads for its goal
             self.far = goal.point
         return goal
 

@@ -73,7 +73,7 @@ class World:
     def open(self) -> np.ndarray:
         """Lookup table: open()[id] is True for air and for blocks too thin to stand in the way."""
         if len(self._open) != len(self.names):
-            self._open = np.array([height(n) == 0.0 or bare(n) == "minecraft:snow" for n in self.names])
+            self._open = np.array([height(n) <= 0.0 or bare(n) == "minecraft:snow" for n in self.names])
         return self._open
 
     def height(self) -> np.ndarray:
