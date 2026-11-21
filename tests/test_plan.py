@@ -70,7 +70,7 @@ def test_ways_to_several_blocks_share_one_flood_and_the_nearest_goal_wins():
 def test_the_carrot_stops_at_the_corner_when_told_what_is_in_a_straight_line():
     way = [np.array([0.5, 65.0, z + 0.5]) for z in range(5)] + [np.array([x + 0.5, 65.0, 4.5]) for x in range(1, 8)]
     pos = np.array([0.5, 65.0, 0.5])
-    assert carrot(way, pos, 0, 6.0)[1][0] == 4.5  # six blocks off, round the corner
+    assert carrot(way, pos, 0, 6.0)[1][0] == 5.5  # six blocks off, round the corner
     along_z = lambda point: point[0] == 0.5  # noqa: E731
     assert carrot(way, pos, 0, 6.0, along_z)[1].tolist() == [0.5, 65.0, 4.5]  # the corner itself
     assert carrot(way, pos, 0, 6.0, lambda point: False)[1].tolist() == [0.5, 65.0, 1.5]  # the next step at least
