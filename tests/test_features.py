@@ -7,7 +7,7 @@ from hinekora_agent.actions import PITCH_MAX, YAW_MAX, from_bin, to_bin
 from hinekora_agent.labels import find_breaks, find_goals
 from hinekora_agent.session import read_ticks
 
-from .conftest import ORE
+from .conftest import ORE, _chunk
 
 
 def test_the_break_is_found_with_what_it_was(session):
@@ -115,3 +115,20 @@ def test_the_far_goal_looks_past_a_teleport_and_stops_where_mining_starts():
     mined = labels.Break(99, (0, 66, 30), "minecraft:stone")
     stop = labels.find_far(kept, find_goals(kept, [mined]))
     assert stop[98] is None and stop[60][2] < 27.0  # not while mining, and no further than where it began
+
+
+def test_the_aim_is_how_far_the_crosshair_is_from_the_blocks_real_shape():
+    extractor = features.Extractor(24.0)
+    extractor.world.put_chunk(_chunk())
+    eye = np.array([8.5, 66.62, 2.5])
+    goal = labels.Goal(labels.BREAK, (8.5, 66.5, 6.5), (8, 66, 6), "minecraft:stone")
+    extractor.world.set_block(8, 66, 6, "minecraft:stone")
+    assert np.allclose(extractor._aim(goal, eye, 0.0, 0.0), 0.0, atol=0.2)  # looking straight at it
+    right = extractor._aim(goal, eye, -30.0, 0.0)  # looking 30 degrees off: the turn back, to its near edge
+    assert 20.0 < right[0] * 45.0 < 26.0 and right[2] == 2.0 and abs(right[1]) < 0.01
+    extractor.world.set_block(8, 66, 6, "minecraft:glass_pane[east=false,north=true,south=true,west=false]")
+    thin = extractor._aim(goal, eye, -5.0, 0.0)  # edge-on, the pane is a strip: 5 degrees off is off it
+    assert 3.5 < thin[2] * 5.0 < 5.0
+    extractor.world.set_block(8, 66, 6, "minecraft:glass_pane[east=true,north=false,south=false,west=true]")
+    assert np.allclose(extractor._aim(goal, eye, -5.0, 0.0), 0.0, atol=0.2)  # face-on it fills the cell
+    assert not extractor._aim(labels.Goal(labels.GO, (8.5, 65.0, 6.5)), eye, 0.0, 0.0).any()

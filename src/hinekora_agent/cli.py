@@ -25,6 +25,7 @@ def main() -> None:
     train.add_argument("--lr", type=float, default=3e-4)
     train.add_argument("--change-weight", type=float, default=4.0, help="weight of ticks where a key changes")
     train.add_argument("--keep-all", action="store_true", help="also keep a checkpoint from every check")
+    train.add_argument("--no-aim", action="store_true", help="without the crosshair's distance from the block to mine")
     train.add_argument("--free", action="store_true",
                        help="no teleport command: the policy is told where the walk is heading and chooses")
     train.add_argument("--shaped-blocks", action="store_true",
@@ -110,4 +111,4 @@ def main() -> None:
                   eval_every=args.eval_every, lr=args.lr, change_weight=args.change_weight, blind=args.blind,
                   free=args.free, shaped=args.shaped_blocks, seed=args.seed, keep_all=args.keep_all, device=args.device,
                   threads=args.threads)  # fmt: skip
-        fit(run, Config(hidden=args.hidden, far=True))
+        fit(run, Config(hidden=args.hidden, far=True, aim=not args.no_aim))

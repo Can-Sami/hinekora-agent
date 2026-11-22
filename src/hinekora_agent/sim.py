@@ -214,6 +214,7 @@ class Start:
     destination: tuple[float, float, float] | None = None  # travel only: get here, mine nothing
     human_ticks: int = 0  # travel only: how long the player took to come within reach of it
     route: tuple[tuple[float, float, float], ...] = ()  # travel only: where the player went, as a guide would draw it
+    break_ticks: int = 15  # how long the player's own blocks took here: it depends on the block and on their gear
 
 
 def family(kind: str) -> tuple[str, ...]:
@@ -228,11 +229,13 @@ def find_starts(session: Path, ticks: int, every: int = 4, travel: float = 0.0) 
     kept = slim(read_ticks(session))
     breaks = find_breaks(kept)
     at = np.array([found.tick for found in breaks])
+    took = np.array([_dug(kept, found) for found in breaks])
     out: list[Start] = []
     for index, found in enumerate(breaks):
         tick = found.tick - 100
         held_out = (tick // MINUTE) % VAL_EVERY == VAL_EVERY - 1
-        start = Start(session, tick, family(found.kind), int(((at > tick) & (at <= tick + ticks)).sum()))
+        ahead = (at > tick) & (at <= tick + ticks)
+        start = Start(session, tick, family(found.kind), int(ahead.sum()), break_ticks=int(np.median(took[ahead])))
         if travel:
             tick = breaks[index - 1].tick + 5 if index else 0
             held_out = (tick // MINUTE) % VAL_EVERY == VAL_EVERY - 1
@@ -248,8 +251,16 @@ def find_starts(session: Path, ticks: int, every: int = 4, travel: float = 0.0) 
     return out[::every]
 
 
+def _dug(ticks: list[dict], found) -> int:
+    """Ticks in a row the block was being dug before it went."""
+    index = found.tick - 1
+    while index >= 0 and (dig := ticks[index].get("dig")) and tuple(dig["b"]) == found.pos:
+        index -= 1
+    return max(found.tick - 1 - index, 1)
+
+
 def rollouts(policy: Policy, vocab: dict, starts: list[Start], ticks: int, decode: Decode | None = None,
-             seed: int = 0, speed: float = 0.36, break_ticks: int = 15, watch=None, warp: bool = True):  # fmt: skip
+             seed: int = 0, speed: float = 0.36, break_ticks: int = 0, watch=None, warp: bool = True):  # fmt: skip
     """For each start (all of one session): the policy plays the sim for `ticks`. Yields what happened.
 
     `watch(start, line, action, live)` is called after every simulated tick."""
@@ -284,7 +295,8 @@ def _play(live: Live, tick: dict, start: Start, ticks: int, speed: float, break_
     player = Player(np.array(tick["p"], dtype=np.float64), *tick["r"], slot=tick.get("slot", 0))
     hotbar = live.extractor.state.hotbar
     item = live.extractor.items.get(WARP_ITEM, -1)
-    sim = Sim(world, player, start.kinds, speed, break_ticks, hotbar.index(item) if item in hotbar else -1)
+    warp_slot = hotbar.index(item) if item in hotbar else -1
+    sim = Sim(world, player, start.kinds, speed, break_ticks or start.break_ticks, warp_slot)
     action = {"keys": [], "yaw": 0.0, "pitch": 0.0}
     trace = {"pos": [], "yaw": [], "pitch": [], "command": [], "keys": [], "on_goal": [], "wall": []}
     route = [np.array(point) for point in start.route] + ([np.array(start.destination)] if start.destination else [])
