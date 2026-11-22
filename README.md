@@ -21,6 +21,7 @@ uv sync
 uv run hka extract                          # ~/hinekora-data/recordings -> ~/hinekora-data/features
 uv run hka train --out ~/hinekora-data/runs/first
 uv run hka sim --run ~/hinekora-data/runs/first       # the checkpoint plays the simulator
+uv run hka exam --run ~/hinekora-data/runs/first      # one exam per skill, beside the player
 uv run hka serve --run ~/hinekora-data/runs/first     # then switch Agent on in the game
 uv run python -m hinekora_agent.rl snapshot --out ~/hinekora-data/snapshots   # starts to play without the recordings
 uv run pytest
@@ -142,6 +143,30 @@ The numbers moved as the measuring was put right, so none from before this date 
 - **Three blocks in ten were not counted.** The server takes a block away a few ticks after its last
   hit and the player is on the next one by then; the labels only saw a block go under the crosshair.
   The player's 14 blocks were 20, and a quarter of the BREAK ticks pointed at the wrong block.
+
+### One exam per skill (`hka exam`)
+
+`hka sim` takes every skill and the planner at once, so a low number does not say which is short.
+`hka exam --run DIR` gives the policy one command the player once carried out, in the minutes
+training never saw, from the player's own position and view, and times it beside the player:
+
+| Exam | What is asked | Policy (22 Nov, after teaching) | Player |
+|---|---|---|---|
+| hit | BREAK a block from the tick it came within reach | 91% go, in 13 ticks; panes 87% | all, in 13 |
+| go | GO along 10 blocks of the player's own way | 82% arrive | all |
+| warp | WARP to where the player's teleport landed | 99% click, 35% land within 3 blocks | all |
+| follow | 20 s of the player's own blocks in their order, no going back to their state between | 5.7 blocks | 20.0 |
+
+One block at a time, from where the player stood and looked, the policy mines nearly as the
+player does, from any angle (90% with the block over 45 degrees to one side). Left to carry on
+from where it put itself, with the player's own plan, it gets a third of the blocks: for four
+mining ticks in ten the block cannot be hit from where it stands, and for half the rest the
+crosshair is not on it. So the planner is not what is short, and neither is a skill taken by
+itself: what is short is every skill from the policy's own states, and standing where the
+block can be hit, which the player does without it ever being a command.
+
+Teleporting is short by itself: the policy clicks after 7 ticks where the player takes 18,
+before it has aimed. One tick in 26 of the recordings is a teleport.
 
 ### Teaching (`python -m hinekora_agent.rl`)
 
