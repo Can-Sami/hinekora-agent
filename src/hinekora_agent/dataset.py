@@ -111,6 +111,8 @@ class Windows(torch.utils.data.Dataset):
         item["prev_slot"] = arrays["act_slot"][before].astype(np.int64)
         item["mask"] = reachable & arrays["valid"][ahead]
         item["cam_mask"] = item["mask"] & arrays["cam_valid"][ahead]
+        if "weight" in arrays:
+            item["weight"] = arrays["weight"][rows]
         return {key: torch.from_numpy(_pad(value, pad)) for key, value in item.items()}
 
 

@@ -311,7 +311,8 @@ class Live:
             self.sequencer.can_warp = extractor.items.get(WARP_ITEM, -1) in extractor.state.hotbar
         goal = self.sequencer.goal(extractor.world, tick)
         row = extractor.observe(tick, goal, self.sequencer.far if self.vocab.get("free") else None)
-        logits, self.memory = self.policy(self._tensors(row), self.memory)
+        self.seen = self._tensors(row)  # kept for whoever wants to learn from this tick
+        logits, self.memory = self.policy(self.seen, self.memory)
         if self.ticks <= WARM_UP:
             return IDLE | {"slot": tick.get("slot", 0)}
         first = {name: values[0, 0, 0] for name, values in logits.items()}

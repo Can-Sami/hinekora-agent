@@ -117,18 +117,44 @@ def test_the_far_goal_looks_past_a_teleport_and_stops_where_mining_starts():
     assert stop[98] is None and stop[60][2] < 27.0  # not while mining, and no further than where it began
 
 
-def test_the_aim_is_how_far_the_crosshair_is_from_the_blocks_real_shape():
+def test_the_aim_is_how_far_the_crosshair_is_from_the_part_of_the_block_that_can_be_hit():
     extractor = features.Extractor(24.0)
     extractor.world.put_chunk(_chunk())
+    world, eye, centre = extractor.world, np.array([8.5, 66.62, 2.5]), np.array([8, 65, 2])
+    goal = labels.Goal(labels.BREAK, (8.5, 66.5, 5.5), (8, 66, 5), "minecraft:stone")
+    aim = lambda yaw: extractor._aim(goal, world.cube(*centre, features.RADIUS), eye, centre, yaw, 0.0)  # noqa: E731
+    world.set_block(8, 66, 5, "minecraft:stone")
+    assert np.allclose(aim(0.0)[:4], 0.0, atol=0.4) and aim(0.0)[4] == 1.0  # looking straight at it
+    right = aim(-30.0)  # looking 30 degrees off: the turn back, as far as its near edge
+    assert 18.0 < right[0] * 45.0 < 26.0 and right[2] == 2.0
+    eye = np.array([7.2, 66.62, 2.5])  # from the side: a block in front of it hides the half behind
+    to_middle = float(-np.degrees(np.arctan2(1.3, 3.0)))
+    assert np.allclose(aim(to_middle)[:4], 0.0, atol=0.4)
+    world.set_block(8, 66, 4, "minecraft:dirt")
+    assert abs(aim(to_middle)[2]) * 5.0 > 2.0 and aim(to_middle)[4] == 1.0  # its middle is hidden; the near half shows
+    world.set_block(7, 66, 4, "minecraft:dirt")
+    assert aim(to_middle)[4] == 0.0  # nothing of it shows
+    for x in (7, 8):
+        world.set_block(x, 66, 4, "minecraft:air")
     eye = np.array([8.5, 66.62, 2.5])
-    goal = labels.Goal(labels.BREAK, (8.5, 66.5, 6.5), (8, 66, 6), "minecraft:stone")
-    extractor.world.set_block(8, 66, 6, "minecraft:stone")
-    assert np.allclose(extractor._aim(goal, eye, 0.0, 0.0), 0.0, atol=0.2)  # looking straight at it
-    right = extractor._aim(goal, eye, -30.0, 0.0)  # looking 30 degrees off: the turn back, to its near edge
-    assert 20.0 < right[0] * 45.0 < 26.0 and right[2] == 2.0 and abs(right[1]) < 0.01
-    extractor.world.set_block(8, 66, 6, "minecraft:glass_pane[east=false,north=true,south=true,west=false]")
-    thin = extractor._aim(goal, eye, -5.0, 0.0)  # edge-on, the pane is a strip: 5 degrees off is off it
-    assert 3.5 < thin[2] * 5.0 < 5.0
-    extractor.world.set_block(8, 66, 6, "minecraft:glass_pane[east=true,north=false,south=false,west=true]")
-    assert np.allclose(extractor._aim(goal, eye, -5.0, 0.0), 0.0, atol=0.2)  # face-on it fills the cell
-    assert not extractor._aim(labels.Goal(labels.GO, (8.5, 65.0, 6.5)), eye, 0.0, 0.0).any()
+    world.set_block(8, 66, 5, "minecraft:glass_pane[east=false,north=true,south=true,west=false]")
+    assert 3.0 < aim(-5.0)[2] * 5.0 < 5.0  # edge-on, the pane is a strip: 5 degrees off is off it
+    world.set_block(8, 66, 5, "minecraft:glass_pane[east=true,north=false,south=false,west=true]")
+    assert np.allclose(aim(-5.0)[:4], 0.0, atol=0.4)  # face-on it fills the cell
+    assert not extractor._aim(goal, world.cube(*centre, 16), eye, centre, 40.0, 0.0, [8, 66, 5])[:4].any()  # on it
+    walk = extractor._aim(labels.Goal(labels.GO, (8.5, 65.0, 6.5)), world.cube(*centre, 16), eye, centre, 0.0, 0.0)
+    assert not walk.any()
+
+
+def test_a_block_that_goes_after_the_crosshair_has_left_it_is_still_a_break():
+    look = lambda b: {"b": b, "id": "minecraft:lime_stained_glass", "d": 2.0}  # noqa: E731
+    dig = lambda t, b: {"look": look(b), "dig": {"b": b, "p": 0.0}, "ev": []}  # noqa: E731
+    first, second = [1, 65, 3], [2, 65, 3]
+    ticks = [dig(t, first) for t in range(10)] + [dig(t, second) for t in range(10, 14)]
+    ticks[12]["ev"] = [{"k": "blk", "b": first, "id": "minecraft:air"}]  # two ticks after the player moved on
+    ticks += [{"ev": [{"k": "blk", "b": second, "id": "minecraft:air"}]}]
+    ticks += [{"ev": []} for _ in range(10)] + [{"ev": [{"k": "blk", "b": [9, 65, 3], "id": "minecraft:air"}]}]
+    found = find_breaks(ticks)
+    assert [(b.tick, b.pos) for b in found] == [(10, (1, 65, 3)), (14, (2, 65, 3))]
+    goals = find_goals([t | {"p": [1.5, 65.0, 1.5]} for t in ticks], found)
+    assert goals[9].block == (1, 65, 3) and goals[10].block == (2, 65, 3)

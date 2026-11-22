@@ -52,19 +52,25 @@ def pick_device(name: str) -> torch.device:
 def losses(logits: dict[str, torch.Tensor], batch: dict[str, torch.Tensor],
            change_weight: float = 1.0) -> dict[str, torch.Tensor]:  # fmt: skip
     mask, cam = batch["mask"], batch["cam_mask"]
+    # a tick may count for more or less than another: play that turned out well, when learning from the policy's own
+    worth = torch.ones_like(mask, dtype=torch.float)
+    if "weight" in batch:
+        worth = batch["weight"][:, :, None].expand(mask.shape)
     keys = fn.binary_cross_entropy_with_logits(logits["keys"], batch["keys"], reduction="none")
     # a held key is right most ticks just by staying held; the ticks that take skill are the changes
     before = torch.cat([batch["prev_keys"][:, :, None], batch["keys"][:, :, :-1]], 2)
-    weight = (1.0 + (change_weight - 1.0) * (batch["keys"] != before))[mask]
+    weight = (1.0 + (change_weight - 1.0) * (batch["keys"] != before))[mask] * worth[mask][:, None]
     # the same for the hotbar: a switch is one tick in hundreds, and the tick that takes the teleport item out
     slot = fn.cross_entropy(logits["slot"][mask], batch["slot"][mask], reduction="none")
     held = torch.cat([batch["prev_slot"][:, :, None], batch["slot"][:, :, :-1]], 2)
-    switch = (1.0 + (change_weight - 1.0) * (batch["slot"] != held))[mask]
+    switch = (1.0 + (change_weight - 1.0) * (batch["slot"] != held))[mask] * worth[mask]
     return {
         "keys": (keys[mask] * weight).sum() / weight.sum(),
         "slot": (slot * switch).sum() / switch.sum(),
-        "yaw": fn.cross_entropy(logits["yaw"][cam], batch["yaw"][cam]),
-        "pitch": fn.cross_entropy(logits["pitch"][cam], batch["pitch"][cam]),
+        "yaw": (fn.cross_entropy(logits["yaw"][cam], batch["yaw"][cam], reduction="none") * worth[cam]).sum()
+        / worth[cam].sum().clamp(min=1e-6),
+        "pitch": (fn.cross_entropy(logits["pitch"][cam], batch["pitch"][cam], reduction="none") * worth[cam]).sum()
+        / worth[cam].sum().clamp(min=1e-6),
     }
 
 

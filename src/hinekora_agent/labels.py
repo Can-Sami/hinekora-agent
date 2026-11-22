@@ -22,6 +22,7 @@ WARP_LEAD = 20  # ticks before the click that are already about the teleport: ta
 WARP_LAG = 8  # ticks the server may take to answer the click
 WARP_JUMP = 3.0  # blocks in one tick that only a teleport covers
 REACH = 5.0  # blocks from the eye to the block's centre
+BREAK_LAG = 6  # ticks the server may take to take away a block that has had its hits
 BREAK_LEAD = 100  # ticks: a BREAK starts at most this long before the block goes
 CARROT = 6.0  # blocks ahead along the player's own path
 CARROT_TICKS = 40  # two seconds: a player who waits and then walks is waiting now, not walking
@@ -47,27 +48,28 @@ class Break:
 
 
 def find_breaks(ticks: Iterable[dict]) -> list[Break]:
-    """A block changes while it was the one being dug the tick before, and it is no longer what it was.
+    """A block the player was digging changes into something else, on the next tick or a few later.
+
+    The server takes the block away a moment after it has had enough hits, and a player who knows how
+    long theirs take is on the next one by then: in a mineshaft three blocks in ten go after the
+    crosshair has left them. The break is where the player left it, one tick after the last dig.
 
     Another player finishing the same block at that instant is counted too; rare, and the
     behaviour up to it was still the player going for that block.
     """
     breaks: list[Break] = []
-    digging: tuple[int, int, int] | None = None
-    kind: str | None = None
+    dug: dict[tuple[int, int, int], tuple[int, str]] = {}  # block -> the last tick it was dug on, what it was
     for index, tick in enumerate(ticks):
-        if digging is not None and kind is not None:
-            for event in tick.get("ev", ()):
-                if event["k"] == "blk" and tuple(event["b"]) == digging and bare(event["id"]) != kind:
-                    breaks.append(Break(index, digging, kind))
-                    break
+        for event in tick.get("ev", ()):
+            if event["k"] == "blk" and (seen := dug.pop(tuple(event["b"]), None)):
+                if index - seen[0] <= BREAK_LAG and bare(event["id"]) != seen[1]:
+                    breaks.append(Break(seen[0] + 1, tuple(event["b"]), seen[1]))
         dig, look = tick.get("dig"), tick.get("look")
-        if dig and "auto" not in tick:
-            digging = tuple(dig["b"])
-            kind = bare(look["id"]) if look and look.get("b") == dig["b"] else None
-        else:
-            digging = kind = None
-    return breaks
+        if dig and "auto" not in tick and look and look.get("b") == dig["b"]:
+            dug[tuple(dig["b"])] = (index, bare(look["id"]))
+        if index % 200 == 0:
+            dug = {block: seen for block, seen in dug.items() if index - seen[0] <= BREAK_LAG}
+    return sorted(breaks, key=lambda found: found.tick)
 
 
 def slim(ticks: Iterable[dict]) -> list[dict]:

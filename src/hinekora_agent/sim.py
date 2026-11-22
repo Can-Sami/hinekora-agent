@@ -61,6 +61,7 @@ class Sim:
         self.hits = 0
         self.broken = 0
         self.time = 0
+        self.sneaking = False
 
     def _top(self, low: np.ndarray, high: np.ndarray) -> float | None:
         """The highest surface of any block reaching into the box, None if it is empty. A block stands as high in
@@ -110,7 +111,7 @@ class Sim:
 
     def _look(self) -> dict | None:
         player = self.player
-        eye = player.pos + (0.0, geo.EYE, 0.0)
+        eye = player.pos + (0.0, geo.EYE_SNEAKING if self.sneaking else geo.EYE, 0.0)  # sneaking lowers the eye
         heading = geo.direction(np.array(player.yaw), np.array(player.pitch))
         for distance in np.arange(0.025, REACH, 0.025):
             point = eye + heading * distance
@@ -156,7 +157,7 @@ class Sim:
         self.use_down = "use" in keys
         if self.warp_at == self.time and (landed := self._warp()):
             events.append({"k": "tp", "p": landed, "from": [0, 0, 0], "yaw": player.yaw, "pitch": player.pitch})
-        sneak = "sneak" in keys
+        sneak = self.sneaking = "sneak" in keys
         forward = ("fwd" in keys) - ("back" in keys)
         strafe = ("left" in keys) - ("right" in keys)
         push = np.array([strafe, forward], dtype=np.float64) * 0.98 * (0.3 if sneak else 1.0)
@@ -222,7 +223,7 @@ def family(kind: str) -> tuple[str, ...]:
     return next((names for names in ALIASES.values() if kind in names), (kind,))
 
 
-def find_starts(session: Path, ticks: int, every: int = 4, travel: float = 0.0) -> list[Start]:
+def find_starts(session: Path, ticks: int, every: int = 4, travel: float = 0.0, held_out: bool = True) -> list[Start]:
     """Take-over moments in the minutes training never saw, at most one per `ticks`: a hundred ticks before
     a block went. With `travel`, just after one went while the next was at least that many blocks away;
     those are for getting there, with nothing to mine on the way."""
@@ -233,12 +234,12 @@ def find_starts(session: Path, ticks: int, every: int = 4, travel: float = 0.0) 
     out: list[Start] = []
     for index, found in enumerate(breaks):
         tick = found.tick - 100
-        held_out = (tick // MINUTE) % VAL_EVERY == VAL_EVERY - 1
+        unseen = (tick // MINUTE) % VAL_EVERY == VAL_EVERY - 1
         ahead = (at > tick) & (at <= tick + ticks)
         start = Start(session, tick, family(found.kind), int(ahead.sum()), break_ticks=int(np.median(took[ahead])))
         if travel:
             tick = breaks[index - 1].tick + 5 if index else 0
-            held_out = (tick // MINUTE) % VAL_EVERY == VAL_EVERY - 1
+            unseen = (tick // MINUTE) % VAL_EVERY == VAL_EVERY - 1
             centre = np.array(found.pos) + 0.5
             away = [np.linalg.norm(centre - t["p"]) if "p" in t else np.inf for t in kept[tick : found.tick]]
             near = next((i for i, d in enumerate(away) if d <= REACH), None)
@@ -246,7 +247,7 @@ def find_starts(session: Path, ticks: int, every: int = 4, travel: float = 0.0) 
                 continue
             route = tuple(tuple(t["p"]) for t in kept[tick : tick + near : 5] if "p" in t)
             start = Start(session, tick, (), 0, tuple(centre.tolist()), near, route)
-        if held_out and tick > 600 and (not out or tick - out[-1].tick > ticks):
+        if unseen == held_out and tick > 600 and (not out or tick - out[-1].tick > ticks):
             out.append(start)
     return out[::every]
 
