@@ -20,7 +20,10 @@ def test_a_try_from_a_snapshot_gives_rows_to_learn_from_and_names_nobody(session
     snap = {"session": "s", "start": 4, "kinds": ("minecraft:infested_cobblestone",), "human_broken": 1,
             "break_ticks": 5, "extractor": rl._crop(base, ticks[4]["p"]), "lead": [rl._plain(chatty)]}  # fmt: skip
     assert snap["lead"][0]["ev"] == [] and not snap["extractor"].state.ents
-    first, second = (rl.play(copy.deepcopy(snap), policy, vocab, Decode(), seed, 30) for seed in (0, 1))
+    rl.save(snap, tmp_path / "snap.npz")
+    first, second = (rl.play(rl.load(tmp_path / "snap.npz"), policy, vocab, Decode(), seed, 30) for seed in (0, 1))
+    again = rl.play(copy.deepcopy(snap), policy, vocab, Decode(), 0, 30)  # read back, it plays as it did
+    assert all(np.array_equal(first["arrays"][key], again["arrays"][key]) for key in again["arrays"])
     arrays = first["arrays"]
     assert arrays["grid"].shape[0] == 30 and arrays["act_keys"].shape == (30, 9) and len(arrays["reward"]) == 30
     assert arrays["reward"].sum() == first["broken"]
