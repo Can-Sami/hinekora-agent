@@ -69,7 +69,7 @@ def main() -> None:
     exam.add_argument("--recordings", type=Path, default=DATA / "recordings")
     exam.add_argument("--every", type=int, default=1, help="take every n-th case of each skill")
     exam.add_argument("--workers", type=int, default=6)
-    exam.add_argument("--out", type=Path, help="write every case as a JSON line here")
+    exam.add_argument("--cases", action="store_true", help="print every case as a JSON line too")
 
     args = parser.parse_args()
     if args.command == "extract":
@@ -109,10 +109,11 @@ def main() -> None:
 
         results = sit(args.run / "policy.pt" if args.run.is_dir() else args.run, args.recordings, args.every,
                       args.workers)  # fmt: skip
+        if args.cases:
+            for result in results:
+                print(json.dumps(result))
         for skill, line in marks(results).items():
             print(skill, json.dumps(line), flush=True)
-        if args.out:
-            args.out.write_text("".join(json.dumps(result) + "\n" for result in results))
     elif args.command == "serve":
         from .live import Decode
         from .live import serve as play

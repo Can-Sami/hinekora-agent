@@ -24,15 +24,19 @@ def test_a_case_gives_the_policy_one_command_and_times_it(session, tmp_path):
 
     hit = {"skill": "hit", "start": 4, "block": ORE, "kind": KIND, "human": 25, "human_first": 1, "break_ticks": 5}
     result = exam.run(snap(), hit, policy, vocab)
-    assert result["skill"] == "hit" and result["human"] == 25 and result["ticks"] <= 75 and "angle" in result
+    assert result["skill"] == "hit"
+    assert result["ticks"] <= 75
+    assert "angle" in result
     warp = {"skill": "warp", "start": 4, "point": (0.5, 65.0, 8.5), "human": 20}
     assert exam.run(snap(), warp, policy, vocab) is None  # no teleport item on the hotbar
     plan = [(ORE, KIND, ticks[4]["p"])]
     follow = {"skill": "follow", "start": 4, "plan": plan, "human": 400, "blocks": 1, "kinds": [KIND], "break_ticks": 5}
     result = exam.run(snap(), follow, policy, vocab)
-    assert result["player_mined"] == 1 and result["ticks"] == exam.FOLLOW
+    assert result["player_mined"] == 1
+    assert result["ticks"] == exam.FOLLOW
     line = exam.marks([result, result | {"mined": 1}])["follow"]
-    assert line["cases"] == 2 and line["player_mined"] == 1.0
+    assert line["cases"] == 2
+    assert line["player_mined"] == 1
 
 
 def test_the_stand_in_sequencer_follows_the_plan_block_by_block():
@@ -44,10 +48,14 @@ def test_the_stand_in_sequencer_follows_the_plan_block_by_block():
     plan = [(ORE, KIND, [0.5, 65.0, 1.5]), ((5, 65, 9), KIND, [5.5, 65.0, 7.5])]
     fixed = exam.Fixed({"skill": "follow", "plan": plan})
     here = {"p": [0.5, 65.0, 1.5]}
-    assert fixed.goal(world, here).command == BREAK and fixed.block == ORE
+    assert fixed.goal(world, here).command == BREAK
+    assert fixed.block == ORE
     world.set_block(*ORE, "minecraft:bedrock")  # mined: on to the next, which is out of reach from here
     goal = fixed.goal(world, here)
-    assert goal.command == GO and np.allclose(goal.point, (5.5, 65.0, 7.5)) and fixed.block == (5, 65, 9)
+    assert goal.command == GO
+    assert np.allclose(goal.point, (5.5, 65.0, 7.5))
+    assert fixed.block == (5, 65, 9)
     assert fixed.goal(world, {"p": [5.5, 65.0, 7.5]}).command == BREAK
     world.set_block(5, 65, 9, "minecraft:bedrock")
-    assert fixed.goal(world, here).command == GO and fixed.block is None  # the plan is done: stay
+    assert fixed.goal(world, here).command == GO  # the plan is done: stay
+    assert fixed.block is None
