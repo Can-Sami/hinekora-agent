@@ -86,7 +86,7 @@ class Extractor:
             if kind == "chunk":
                 self.world.put_chunk(event)
             elif kind == "blk":
-                self.world.set_block(*event["b"], event["id"])
+                self.world.set_block(*event["b"], event["id"] + event.get("st", ""))
             elif kind == "ents":
                 state.previous_ents = {e["e"]: e["p"] for e in state.ents}
                 state.ents = tuple(event["v"])

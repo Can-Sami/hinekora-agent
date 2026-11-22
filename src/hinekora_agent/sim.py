@@ -5,7 +5,7 @@ From there the policy's inputs move a player with vanilla walking physics, turn 
 break a wanted block after it has been hit for long enough. Each tick comes out as a recorder
 line, so the policy sees it through the same code as in the game.
 
-It is not the game. Every block is a whole cube, nobody else is there, items do nothing and
+It is not the game. Every block but a pane is a whole cube to the crosshair, nobody else is there, items do nothing and
 nothing fights back. It answers "does the policy get to the block and mine it", not "is it safe".
 """
 
@@ -23,7 +23,7 @@ from .labels import WARP_ITEM, find_breaks, slim
 from .live import ALIASES, WARM_UP, Decode, Live
 from .model import Policy
 from .session import load_meta, read_ticks
-from .world import World
+from .world import World, in_pane
 
 HALF, HEIGHT = 0.3, 1.8
 GRAVITY, DRAG = 0.08, 0.98
@@ -112,9 +112,13 @@ class Sim:
         player = self.player
         eye = player.pos + (0.0, geo.EYE, 0.0)
         heading = geo.direction(np.array(player.yaw), np.array(player.pitch))
-        for distance in np.arange(0.05, REACH, 0.05):
-            cell = tuple(int(v) for v in np.floor(eye + heading * distance))
+        for distance in np.arange(0.025, REACH, 0.025):
+            point = eye + heading * distance
+            cell = tuple(int(v) for v in np.floor(point))
             block = self.world.block(*cell)
+            reach = self.world.pane(*cell)
+            if reach is not None and not in_pane(reach, point[0] - cell[0], point[2] - cell[2]):
+                continue  # past the pane's edge: the crosshair is on whatever is behind it
             if not self.world.open()[block]:
                 return {"b": list(cell), "id": self.world.names[block], "f": "north", "d": round(float(distance), 2)}
         return None

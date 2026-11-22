@@ -33,6 +33,22 @@ def shaped(name: str) -> str:
     return base
 
 
+def arms(name: str) -> str | None:
+    """Which ways a pane or bars reach out from the post in its middle, as letters of "nesw"; None for any
+    other block. A pane is two sixteenths thick: seen edge-on most of its cell is open."""
+    if not bare(name).endswith(("_pane", "iron_bars")):
+        return None
+    return "".join(side[0] for side in ("north", "east", "south", "west") if f"{side}=true" in name)
+
+
+def in_pane(reach: str, x: float, z: float) -> bool:
+    """Whether a point of the cell, 0 to 1 each way, is inside a pane that reaches out as `reach` says."""
+    low, high = 7 / 16, 9 / 16
+    if low <= x <= high:
+        return low <= z <= high or (z < low and "n" in reach) or (z > high and "s" in reach)
+    return low <= z <= high and ((x < low and "w" in reach) or (x > high and "e" in reach))
+
+
 def height(name: str) -> float:
     """How far up its cell a block of this `shaped` name stands in a walker's way, 0 for none."""
     base = bare(name)
@@ -51,6 +67,8 @@ class World:
         self._ids: dict[str, int] = {AIR[0]: 0}
         # (chunk x, chunk z) -> {section y -> int (whole section) or uint16 [y][z][x]}
         self._columns: dict[tuple[int, int], dict[int, int | np.ndarray]] = {}
+        # (chunk x, chunk z) -> {(x, y, z) -> `arms` of the pane there}; the ids do not tell panes apart
+        self._panes: dict[tuple[int, int], dict[tuple[int, int, int], str]] = {}
         self._air = np.ones(1, dtype=bool)
         self._open = np.ones(1, dtype=bool)
         self._height = np.zeros(1)
@@ -85,9 +103,11 @@ class World:
     def clear(self) -> None:
         """A new world: nothing from the old one is there any more. Ids are kept."""
         self._columns.clear()
+        self._panes.clear()
 
     def put_chunk(self, event: dict) -> None:
         column: dict[int, int | np.ndarray] = {}
+        panes: dict[tuple[int, int, int], str] = {}
         for section in event["s"]:
             palette = np.array([self.id_of(n) for n in section["pal"]], dtype=np.uint16)
             if "idx" not in section:
@@ -96,7 +116,14 @@ class World:
             kind = np.uint8 if section["w"] == 1 else ">u2"
             raw = np.frombuffer(base64.b64decode(section["idx"]), dtype=kind)
             column[section["y"]] = palette[raw].reshape(SIDE, SIDE, SIDE)
+            for index, name in enumerate(section["pal"]):
+                if (reach := arms(name)) is not None:
+                    for at in np.flatnonzero(raw == index).tolist():  # x fastest, then z, then y
+                        cell = (event["x"] * SIDE + at % SIDE, section["y"] * SIDE + at // (SIDE * SIDE),
+                                event["z"] * SIDE + at // SIDE % SIDE)  # fmt: skip
+                        panes[cell] = reach
         self._columns[(event["x"], event["z"])] = column
+        self._panes[(event["x"], event["z"])] = panes
 
     def set_block(self, x: int, y: int, z: int, name: str) -> None:
         column = self._columns.get((x >> 4, z >> 4))
@@ -107,6 +134,15 @@ class World:
             section = np.full((SIDE, SIDE, SIDE), section, dtype=np.uint16)
             column[y >> 4] = section
         section[y & 15, z & 15, x & 15] = self.id_of(name)
+        panes = self._panes.setdefault((x >> 4, z >> 4), {})
+        if (reach := arms(name)) is not None:
+            panes[(x, y, z)] = reach
+        else:
+            panes.pop((x, y, z), None)
+
+    def pane(self, x: int, y: int, z: int) -> str | None:
+        """The `arms` of the pane in this cell, None if it holds anything else."""
+        return self._panes.get((x >> 4, z >> 4), {}).get((x, y, z))
 
     def block(self, x: int, y: int, z: int) -> int:
         section = self._columns.get((x >> 4, z >> 4), {}).get(y >> 4, 0)
