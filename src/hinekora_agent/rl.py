@@ -13,10 +13,8 @@ No chat, no names, no entities, so it can be played on a machine the recordings 
 
 import argparse
 import dataclasses
-import gzip
 import json
 import multiprocessing
-import pickle
 import time
 from pathlib import Path
 
@@ -65,6 +63,46 @@ def _crop(base: Extractor, pos) -> Extractor:
     return out
 
 
+def save(snap: dict, path: Path) -> None:
+    """A snapshot as arrays and JSON, so reading one back runs nothing."""
+    extractor = snap["extractor"]
+    world, state = extractor.world, extractor.state
+    where, sections, whole = [], [], []
+    for (cx, cz), column in world._columns.items():
+        for y, section in column.items():
+            if isinstance(section, np.ndarray):
+                where.append((cx, cz, y))
+                sections.append(section)
+            else:
+                whole.append((cx, cz, y, int(section)))
+    plain = {key: value for key, value in snap.items() if key != "extractor"} | {
+        "names": world.names, "items": list(extractor.items), "entity_range": extractor.entity_range,
+        "hotbar": list(state.hotbar), "hp": state.hp, "stages": [[*pos, stage] for pos, stage in state.stages.items()],
+        "whole": whole, "panes": [[*pos, reach] for panes in world._panes.values() for pos, reach in panes.items()],
+    }  # fmt: skip
+    np.savez_compressed(path, plain=np.array(json.dumps(plain)), where=np.array(where, dtype=np.int32).reshape(-1, 3),
+                        sections=np.array(sections, dtype=np.uint16).reshape(-1, 16, 16, 16))  # fmt: skip
+
+
+def load(path: Path) -> dict:
+    with np.load(path, allow_pickle=False) as data:
+        snap, where, sections = json.loads(str(data["plain"])), data["where"], data["sections"]
+    extractor = Extractor(snap.pop("entity_range"))
+    world, state = extractor.world, extractor.state
+    world.names = snap.pop("names")
+    world._ids = {name: index for index, name in enumerate(world.names)}
+    for (cx, cz, y), section in zip(where.tolist(), sections, strict=True):
+        world._columns.setdefault((cx, cz), {})[y] = section.copy()
+    for cx, cz, y, block in snap.pop("whole"):
+        world._columns.setdefault((cx, cz), {})[y] = block
+    for x, y, z, reach in snap.pop("panes"):
+        world._panes.setdefault((x >> 4, z >> 4), {})[(x, y, z)] = reach
+    extractor.items = {name: index for index, name in enumerate(snap.pop("items"))}
+    state.hotbar, state.hp = tuple(snap.pop("hotbar")), snap.pop("hp")
+    state.stages = {(x, y, z): stage for x, y, z, stage in snap.pop("stages")}
+    return snap | {"kinds": tuple(snap["kinds"]), "extractor": extractor}
+
+
 def snapshot(recordings: Path, out: Path, ticks: int, held_out: bool, every: int = 1) -> int:
     """Writes one file per start under `out`; returns how many."""
     out.mkdir(parents=True, exist_ok=True)
@@ -90,8 +128,7 @@ def snapshot(recordings: Path, out: Path, ticks: int, held_out: bool, every: int
             if open_ and index == open_[0]["start"]:
                 snap = open_.pop(0)
                 if "p" in tick:
-                    with gzip.open(out / f"{snap['session']}-{snap['start']}.pkl.gz", "wb", compresslevel=3) as file:
-                        pickle.dump(snap, file)
+                    save(snap, out / f"{snap['session']}-{snap['start']}.npz")
                     count += 1
             if not waiting and not open_:
                 break
@@ -152,9 +189,7 @@ def _try(job: tuple) -> dict:
     if checkpoint not in _loaded:
         _loaded.clear()
         _loaded[checkpoint] = load_policy(Path(checkpoint))
-    with gzip.open(path, "rb") as file:
-        snap = pickle.load(file)  # noqa: S301  our own files
-    result = play(snap, *_loaded[checkpoint], decode, seed, ticks)
+    result = play(load(Path(path)), *_loaded[checkpoint], decode, seed, ticks)
     if not keep:
         del result["arrays"]
     return result
@@ -224,8 +259,8 @@ def improve(args) -> None:
         arrays["far"] = np.zeros_like(arrays["far"])
         arrays["weight"] = np.ones(len(arrays["valid"]), dtype=np.float32)
     learn = [w for w in windows(human, 128, 64) if not w.validation]
-    train_snaps = sorted(args.snapshots.glob("train/*.pkl.gz"))
-    test_snaps = sorted(args.snapshots.glob("test/*.pkl.gz"))
+    train_snaps = sorted(args.snapshots.glob("train/*.npz"))
+    test_snaps = sorted(args.snapshots.glob("test/*.npz"))
     skip = max(len(train_snaps) // args.starts, 1) if args.starts else 1  # each round takes other starts
     explore = [Decode(camera=camera, temperature=args.temperature, hold=0.8, sharpen=args.sharpen)
                for camera in args.cameras for _ in range(args.tries)]  # fmt: skip
