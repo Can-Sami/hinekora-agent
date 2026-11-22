@@ -82,7 +82,8 @@ Two rules the features follow:
 `hka sim` takes moments from the held-out minutes, 5 s before the player mined
 something, and lets the checkpoint play from there for 20 s: vanilla walking
 physics on the recorded world, a view that turns, wanted blocks that break
-after 15 ticks of being hit. It prints, per start and on average, the blocks
+after as many ticks of being hit as the player's own took at that moment (10 in a mineshaft
+with a good drill, over 20 on tungsten). It prints, per start and on average, the blocks
 broken next to what the player broke in the same 20 s, the distance walked,
 ticks spent against a wall, and how the camera moved (`turn`, `jitter`,
 `flips`) so it can be compared with a hand on a mouse.
@@ -122,23 +123,25 @@ there, and nothing here tries to make it look like anything else.
 Works: labels, extraction, training, the planner and sequencer, the simulator,
 and the loop that plays a checkpoint in the game.
 
-On 21 Nov 2026, from 5 hours of recordings (103 held-out starts, 20 s each):
+On 22 Nov 2026, from 10 hours of recordings (173 held-out starts, 20 s each), with panes as thin
+as they are and blocks breaking as fast as the player's own did:
 
 | | Player | Policy |
 |---|---|---|
-| Blocks mined | 11.9 | 7.2 to 8.6 depending on the run |
-| Got to a block 15+ blocks away | always, in 6 s | 65 to 71%, in about 10 s |
+| Blocks mined | 14.0 | 7.7 to 8.0 depending on the run |
 
-Three runs that differ only in their seed mined 7.0, 7.2 and 7.3, so a
-difference under half a block between two runs says nothing. BREAK is the
-stronger half: once a block is within reach it is on it in about 5 ticks.
-Getting there is the weaker one, and asking for teleports adds little to it
-yet (71% against 65% without). In the game the two-command policy mined 80
-gemstones in 2 minutes on its first long try.
+Earlier numbers (7 to 8.6 blocks against 11.9, from 5 hours) were on a simulator where a pane was
+a whole cube and every block took 15 ticks; on that one the same data gave about one block more
+than half of it did. Two runs that differ only in their seed are within a quarter of a block.
 
-Things tried that did not help: hiding the policy's own motion, the carrot's
-distance, sampling the camera turn (it shakes; `--camera flow` flicks like the
-recordings but mines a quarter less), a vocabulary entry per block shape (7.2
+Played in the game for a minute, the policy had the crosshair on a wanted block for 36% of
+the ticks it was mining a pane and 75% for a whole block; the player's own are 84% and 90%.
+Once it is on a block it stays on it. The time goes on blocks it never gets the crosshair on.
+
+Things tried that did not help: hiding the policy's own motion, the carrot's distance, sampling
+the camera turn (it shakes; `--camera flow` flicks like the recordings but mines a quarter less),
+a vocabulary entry per block shape, and telling the policy how many degrees the crosshair is
+from the block's real shape (the `aim` input, on by default, `--no-aim` to leave out: 7.8
 against 7.8 blocks).
 
 Not built yet:

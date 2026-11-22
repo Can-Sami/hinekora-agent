@@ -19,6 +19,7 @@ class Config:
     item_dim: int = 8
     dropout: float = 0.1
     far: bool = False  # the goal input also holds where the walk is heading; checkpoints from before have none
+    aim: bool = False  # and how far the crosshair is from the block to mine, of its real shape
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -61,7 +62,7 @@ class Policy(nn.Module):
         self.ray = nn.Linear(c.block_dim + 1, 8)
         self.rays = nn.Sequential(nn.GELU(), nn.Flatten(), nn.Linear(rays * 8, 128), nn.GELU())
         self.own = _mlp(f.SELF_DIM + 9 * c.item_dim, 96, 64)
-        self.goal = _mlp(f.GOAL_DIM * (2 if c.far else 1) + c.block_dim + 8, 96, 64)
+        self.goal = _mlp(f.GOAL_DIM * (2 if c.far else 1) + f.AIM_DIM * c.aim + c.block_dim + 8, 96, 64)
         self.look = _mlp(f.LOOK_DIM + c.block_dim, 48, 32)
         self.boi = _Set(f.BOI_DIM, 64)
         self.ents = _Set(f.ENT_DIM, 64)
@@ -80,7 +81,8 @@ class Policy(nn.Module):
         grid = self.grid(cells.permute(0, 1, 4, 2, 3).flatten(1, 2))
         ray = torch.cat([self.block(obs["ray_kind"].long()), obs["ray_dist"][..., None]], -1)
         own = torch.cat([obs["self"], self.item(obs["hotbar"].long()).reshape(n, -1)], -1)
-        goal = torch.cat([obs["goal"], *([obs["far"]] if self.config.far else []), self.block(obs["goal_kind"].long()),
+        goal = torch.cat([obs["goal"], *([obs["far"]] if self.config.far else []),
+                          *([obs["aim"]] if self.config.aim else []), self.block(obs["goal_kind"].long()),
                           self.goal_type(obs["goal_type"].long())], -1)  # fmt: skip
         look = torch.cat([obs["look"], self.block(obs["look_kind"].long())], -1)
         parts = [grid, self.rays(self.ray(ray)), self.own(own), self.goal(goal), self.look(look),

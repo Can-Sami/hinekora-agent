@@ -1,6 +1,7 @@
 """The world as the client had it, rebuilt from "chunk" and "blk" events."""
 
 import base64
+import functools
 
 import numpy as np
 
@@ -41,12 +42,31 @@ def arms(name: str) -> str | None:
     return "".join(side[0] for side in ("north", "east", "south", "west") if f"{side}=true" in name)
 
 
+PANE_LOW, PANE_HIGH = 7 / 16, 9 / 16
+
+
 def in_pane(reach: str, x: float, z: float) -> bool:
     """Whether a point of the cell, 0 to 1 each way, is inside a pane that reaches out as `reach` says."""
-    low, high = 7 / 16, 9 / 16
+    low, high = PANE_LOW, PANE_HIGH
     if low <= x <= high:
         return low <= z <= high or (z < low and "n" in reach) or (z > high and "s" in reach)
     return low <= z <= high and ((x < low and "w" in reach) or (x > high and "e" in reach))
+
+
+@functools.cache
+def body(reach: str | None) -> np.ndarray:
+    """Points [N, 3] spread through a block's cell, a little inside its surface: the whole cube for
+    None, else the post and arms of a pane that reaches out as `reach` says."""
+    edge = 0.04
+    along = np.linspace(edge, 1.0 - edge, 9)
+    if reach is None:
+        return np.stack(np.meshgrid(along, along, along, indexing="ij"), -1).reshape(-1, 3)
+    thin = np.array([PANE_LOW + edge, 0.5, PANE_HIGH - edge])
+    spans = {"": (thin, thin), "n": (thin, along[along < PANE_LOW]), "s": (thin, along[along > PANE_HIGH]),
+             "w": (along[along < PANE_LOW], thin), "e": (along[along > PANE_HIGH], thin)}  # fmt: skip
+    parts = [np.stack(np.meshgrid(spans[side][0], along, spans[side][1], indexing="ij"), -1).reshape(-1, 3)
+             for side in ("", *reach)]  # fmt: skip
+    return np.concatenate(parts)
 
 
 def height(name: str) -> float:

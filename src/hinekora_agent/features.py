@@ -17,9 +17,9 @@ from . import geometry as geo
 from .actions import KEYS
 from .labels import BREAK, GO, WARP, Goal, find_breaks, find_far, find_goals, find_warps, slim
 from .session import load_meta, read_ticks
-from .world import World
+from .world import World, body
 
-VERSION = 6  # 5: WARP, the teleports; 6: block shapes, the far goal, and the labels without WARP beside
+VERSION = 7  # 6: block shapes, the far goal, and the labels without WARP beside; 7: how far off the aim is
 RADIUS = 16  # the cube everything below is read from
 GRID_Y = (-4, 7)  # rows from the feet block: 4 below to 6 above
 GRID_HALF = 7
@@ -30,7 +30,7 @@ BOI_RADIUS = 8
 BOI_MAX = 24
 ENT_MAX = 16
 
-SELF_DIM, LOOK_DIM, GOAL_DIM, BOI_DIM, ENT_DIM = 22, 5, 9, 5, 8
+SELF_DIM, LOOK_DIM, GOAL_DIM, BOI_DIM, ENT_DIM, AIM_DIM = 22, 5, 9, 5, 8, 4
 
 
 def _grid_index() -> list[tuple[np.ndarray, np.ndarray]]:
@@ -170,6 +170,7 @@ class Extractor:
             "goal_type": goal.command if goal else 0, "boi": boi, "boi_mask": boi_mask,
             "far": self._goal(Goal(GO, tuple(far)) if far is not None else None, pos, eye, yaw, pitch)[0],
             "ents": ents, "ent_mask": ent_mask, "look": look, "look_kind": look_kind,
+            "aim": self._aim(goal, eye, yaw, pitch),
         }  # fmt: skip
 
     def _goal(self, goal: Goal | None, pos, eye, yaw: float, pitch: float) -> tuple[np.ndarray, int]:
@@ -185,6 +186,21 @@ class Extractor:
         row[:] = [1.0, 1.0, *np.clip(ego / 16.0, -2.0, 2.0), np.log1p(distance) / 4.0,
                   np.sin(bearing), np.cos(bearing), (rise - pitch) / 90.0]  # fmt: skip
         return row, self.world.id_of(goal.kind) if goal.kind else 0
+
+    def _aim(self, goal: Goal | None, eye, yaw: float, pitch: float) -> np.ndarray:
+        """The turn and tilt, in degrees, that would put the crosshair on the nearest part of the block to
+        mine: of its real shape, so for a pane seen edge-on that is a thin strip. The goal itself only says
+        where the middle of the cell is, and to a tenth of a turn. Twice: coarse, and fine for the last degrees."""
+        row = np.zeros(AIM_DIM, dtype=np.float32)
+        if goal is None or goal.block is None:
+            return row
+        delta = body(self.world.pane(*goal.block)) + goal.block - eye
+        turn = (-np.degrees(np.arctan2(delta[:, 0], delta[:, 2])) - yaw + 180.0) % 360.0 - 180.0
+        tilt = -np.degrees(np.arctan2(delta[:, 1], np.hypot(delta[:, 0], delta[:, 2]))) - pitch
+        nearest = np.argmin((turn * np.cos(np.radians(pitch))) ** 2 + tilt**2)
+        off = np.array([turn[nearest], tilt[nearest]])
+        row[:] = np.clip(np.concatenate([off / 45.0, off / 5.0]), -2.0, 2.0)
+        return row
 
     def _look(self, tick: dict, goal: Goal | None) -> tuple[np.ndarray, int]:
         look = tick.get("look")
@@ -288,6 +304,7 @@ SHAPES = {
     "boi": ((BOI_MAX, BOI_DIM), np.float32), "boi_mask": ((BOI_MAX,), bool),
     "ents": ((ENT_MAX, ENT_DIM), np.float32), "ent_mask": ((ENT_MAX,), bool),
     "look": ((LOOK_DIM,), np.float32), "look_kind": ((), np.uint16),
+    "aim": ((AIM_DIM,), np.float32),
 }  # fmt: skip
 OBSERVATION = tuple(SHAPES)
 # the same ticks labelled without WARP: a run trained with `free` swaps these in for goal and goal_type
