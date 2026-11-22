@@ -22,6 +22,7 @@ uv run hka extract                          # ~/hinekora-data/recordings -> ~/hi
 uv run hka train --out ~/hinekora-data/runs/first
 uv run hka sim --run ~/hinekora-data/runs/first       # the checkpoint plays the simulator
 uv run hka serve --run ~/hinekora-data/runs/first     # then switch Agent on in the game
+uv run python -m hinekora_agent.rl snapshot --out ~/hinekora-data/snapshots   # starts to play without the recordings
 uv run pytest
 ```
 
@@ -123,26 +124,45 @@ there, and nothing here tries to make it look like anything else.
 Works: labels, extraction, training, the planner and sequencer, the simulator,
 and the loop that plays a checkpoint in the game.
 
-On 22 Nov 2026, from 10 hours of recordings (173 held-out starts, 20 s each), with panes as thin
-as they are and blocks breaking as fast as the player's own did:
+On 22 Nov 2026, from 10 hours of recordings (182 held-out starts, 20 s each):
 
 | | Player | Policy |
 |---|---|---|
-| Blocks mined | 14.0 | 7.7 to 8.0 depending on the run |
+| Blocks mined | 20.4 | 8.3 to 9.0 trained on the recordings alone, 9.8 after a round of teaching |
+| Got to a block 15+ blocks away | always, in 6 s | 74% walking, 61% when asked to teleport |
 
-Earlier numbers (7 to 8.6 blocks against 11.9, from 5 hours) were on a simulator where a pane was
-a whole cube and every block took 15 ticks; on that one the same data gave about one block more
-than half of it did. Two runs that differ only in their seed are within a quarter of a block.
+The numbers moved as the measuring was put right, so none from before this date compare:
 
-Played in the game for a minute, the policy had the crosshair on a wanted block for 36% of
-the ticks it was mining a pane and 75% for a whole block; the player's own are 84% and 90%.
-Once it is on a block it stays on it. The time goes on blocks it never gets the crosshair on.
+- **Panes are thin.** To the simulator's crosshair every block was a whole cube; the policy missed panes
+  in the game and scored as if it had not. On recorded ticks the simulated crosshair now names the game's
+  block 95% of the time.
+- **Blocks break as fast as the player's did** at that moment, not in 15 ticks whatever they are.
+- **Sneaking lowers the eye.** The simulator cast the crosshair from standing height while the policy,
+  like the player, mines sneaking: six degrees off at three blocks.
+- **Three blocks in ten were not counted.** The server takes a block away a few ticks after its last
+  hit and the player is on the next one by then; the labels only saw a block go under the crosshair.
+  The player's 14 blocks were 20, and a quarter of the BREAK ticks pointed at the wrong block.
+
+### Teaching (`python -m hinekora_agent.rl`)
+
+Trained on recordings alone the policy sits, for a quarter of its ticks, a few degrees off a block it
+could hit: a spot the player never stayed in, so nothing in the recordings says how to leave it.
+`rl snapshot` turns the starts into files with the blocks around the player and nothing that names
+anyone, so they can be played on another machine, 180 tries in half a minute on 22 cores.
+`rl improve --teach 0.6` plays them, and on every tick the policy was off a block it could hit, the
+input to learn is a turn towards the part of it that shows; those ticks are learnt together with the
+recordings. One round took it from 9.0 to 10.3 blocks (9.8 on the full simulator); more rounds added nothing.
+
+Without `--teach` the same command is reinforcement: several tries per start with drawn inputs, each
+tick weighted by the blocks that followed against the other tries. It made the policy worse every
+round it ran (9.0 to 7.9 in two), with or without a floor under which a tick is not learnt from:
+what follows a tick says more about where that try was than about the input on it.
 
 Things tried that did not help: hiding the policy's own motion, the carrot's distance, sampling
 the camera turn (it shakes; `--camera flow` flicks like the recordings but mines a quarter less),
-a vocabulary entry per block shape, and telling the policy how many degrees the crosshair is
-from the block's real shape (the `aim` input, on by default, `--no-aim` to leave out: 7.8
-against 7.8 blocks).
+a vocabulary entry per block shape, twice the width (`--hidden 512`), twice the weight on key
+changes, and reinforcement as above. The `aim` input (the degrees from the crosshair to the part of
+the block that can be hit; `--no-aim` leaves it out) adds little by itself, and is what teaching uses.
 
 Not built yet:
 

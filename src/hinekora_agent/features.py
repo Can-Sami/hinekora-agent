@@ -19,7 +19,7 @@ from .labels import BREAK, GO, WARP, Goal, find_breaks, find_far, find_goals, fi
 from .session import load_meta, read_ticks
 from .world import World, body
 
-VERSION = 7  # 6: block shapes, the far goal, and the labels without WARP beside; 7: how far off the aim is
+VERSION = 9  # 8: how far off the aim is from the part of the block that can be hit; 9: breaks the server was late with
 RADIUS = 16  # the cube everything below is read from
 GRID_Y = (-4, 7)  # rows from the feet block: 4 below to 6 above
 GRID_HALF = 7
@@ -27,10 +27,12 @@ RAY_YAW = np.linspace(-50.0, 50.0, 11)
 RAY_PITCH = np.linspace(-30.0, 30.0, 7)
 RAY_STEPS = np.arange(0.25, RADIUS + 0.01, 0.25)
 BOI_RADIUS = 8
+AIM_REACH = 4.5  # blocks from the eye that the crosshair reaches
+AIM_STEPS = np.linspace(0.0, 1.0, 37)  # of the way to a point: an eighth of a block apart at full reach
 BOI_MAX = 24
 ENT_MAX = 16
 
-SELF_DIM, LOOK_DIM, GOAL_DIM, BOI_DIM, ENT_DIM, AIM_DIM = 22, 5, 9, 5, 8, 4
+SELF_DIM, LOOK_DIM, GOAL_DIM, BOI_DIM, ENT_DIM, AIM_DIM = 22, 5, 9, 5, 8, 5
 
 
 def _grid_index() -> list[tuple[np.ndarray, np.ndarray]]:
@@ -170,7 +172,7 @@ class Extractor:
             "goal_type": goal.command if goal else 0, "boi": boi, "boi_mask": boi_mask,
             "far": self._goal(Goal(GO, tuple(far)) if far is not None else None, pos, eye, yaw, pitch)[0],
             "ents": ents, "ent_mask": ent_mask, "look": look, "look_kind": look_kind,
-            "aim": self._aim(goal, eye, yaw, pitch),
+            "aim": self._aim(goal, cube, eye, centre, yaw, pitch, (tick.get("look") or {}).get("b")),
         }  # fmt: skip
 
     def _goal(self, goal: Goal | None, pos, eye, yaw: float, pitch: float) -> tuple[np.ndarray, int]:
@@ -187,19 +189,31 @@ class Extractor:
                   np.sin(bearing), np.cos(bearing), (rise - pitch) / 90.0]  # fmt: skip
         return row, self.world.id_of(goal.kind) if goal.kind else 0
 
-    def _aim(self, goal: Goal | None, eye, yaw: float, pitch: float) -> np.ndarray:
+    def _aim(self, goal: Goal | None, cube, eye, centre, yaw: float, pitch: float, looked=None) -> np.ndarray:
         """The turn and tilt, in degrees, that would put the crosshair on the nearest part of the block to
-        mine: of its real shape, so for a pane seen edge-on that is a thin strip. The goal itself only says
-        where the middle of the cell is, and to a tenth of a turn. Twice: coarse, and fine for the last degrees."""
+        mine that can be hit from here: of its real shape (a pane seen edge-on is a thin strip), within
+        reach, with nothing in front. A block half behind another is mined by its other half, and the goal
+        only says where the middle of the cell is. Twice, coarse and fine, then whether any part can be hit;
+        if none can, the nearest part whatever is in front. With the crosshair on the block there is no turn to make."""
         row = np.zeros(AIM_DIM, dtype=np.float32)
         if goal is None or goal.block is None:
+            return row
+        if looked is not None and tuple(looked) == goal.block:
+            row[4] = 1.0
             return row
         delta = body(self.world.pane(*goal.block)) + goal.block - eye
         turn = (-np.degrees(np.arctan2(delta[:, 0], delta[:, 2])) - yaw + 180.0) % 360.0 - 180.0
         tilt = -np.degrees(np.arctan2(delta[:, 1], np.hypot(delta[:, 0], delta[:, 2]))) - pitch
-        nearest = np.argmin((turn * np.cos(np.radians(pitch))) ** 2 + tilt**2)
-        off = np.array([turn[nearest], tilt[nearest]])
-        row[:] = np.clip(np.concatenate([off / 45.0, off / 5.0]), -2.0, 2.0)
+        off = (turn * np.cos(np.radians(pitch))) ** 2 + tilt**2
+        # along the line to each point, a step every eighth of a block: is any cell but the block's own in the way
+        cells = np.floor(eye + delta[:, None, :] * AIM_STEPS[None, :, None]).astype(int)
+        own = (cells == np.array(goal.block)).all(-1)
+        at = np.clip(cells - centre + RADIUS, 0, 2 * RADIUS)
+        clear = (self.world.open()[cube[at[..., 1], at[..., 2], at[..., 0]]] | own).all(1)
+        seen = clear & (np.linalg.norm(delta, axis=1) <= AIM_REACH)
+        nearest = np.argmin(np.where(seen, off, np.inf) if seen.any() else off)
+        both = np.array([turn[nearest], tilt[nearest]])
+        row[:] = [*np.clip(np.concatenate([both / 45.0, both / 5.0]), -2.0, 2.0), seen.any()]
         return row
 
     def _look(self, tick: dict, goal: Goal | None) -> tuple[np.ndarray, int]:

@@ -58,7 +58,7 @@ def body(reach: str | None) -> np.ndarray:
     """Points [N, 3] spread through a block's cell, a little inside its surface: the whole cube for
     None, else the post and arms of a pane that reaches out as `reach` says."""
     edge = 0.04
-    along = np.linspace(edge, 1.0 - edge, 9)
+    along = np.linspace(edge, 1.0 - edge, 7)
     if reach is None:
         return np.stack(np.meshgrid(along, along, along, indexing="ij"), -1).reshape(-1, 3)
     thin = np.array([PANE_LOW + edge, 0.5, PANE_HIGH - edge])
