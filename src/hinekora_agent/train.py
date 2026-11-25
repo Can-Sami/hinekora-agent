@@ -10,9 +10,9 @@ import torch
 from torch.nn import functional as fn
 
 from .actions import PITCH_MAX, YAW_MAX, bin_centres, from_bin
-from .dataset import MOTION, Windows, build_vocab, load_session, windows
-from .features import OBSERVATION
-from .labels import BREAK, GO, WARP
+from .dataset import MOTION, Windows, archetypes, build_vocab, cache_for, load_session, windows
+from .features import INPUTS
+from .labels import ATTACK, BREAK, GO, USE, WARP
 from .model import Config, Policy
 
 WEIGHTS = {"keys": 1.0, "slot": 0.5, "yaw": 1.0, "pitch": 1.0}
@@ -34,6 +34,18 @@ class Run:
     # policy mined 7.2 blocks with them and 7.8 without, the floor being split eight ways
     shaped: bool = False
     blind: bool = False  # hide the player's own motion, so "keep doing what I was doing" cannot be read off it
+    # the share of training windows whose block, item and entity names are hidden (dataset.Windows): what makes
+    # a policy carry out a command on a block or with an item it has no name for. Only with interface 2
+    hide: float = 0.5
+    # the share of training windows whose hotbar is in another order (dataset.Windows._dealt): what makes "the
+    # slot of the command" any slot, where the recordings have the drill in one. Only with interface 2
+    deal: float = 0.5
+    # sessions whose BREAK ticks on these blocks are not learnt from: to ask afterwards whether the policy mines
+    # a kind of block it has only ever walked past
+    without: tuple[str, ...] = ()
+    share: float = 1.0  # learn from this share of the training windows, the earliest: what less recording would give
+    settle: int = 0  # ticks ahead a walk has to begin within, or the tick's goal is to stay: see `settle`
+    cache: Path | None = None  # the sessions' large arrays are kept as files under here and read as needed
     eval_every: int = 0  # steps between held-out checks; the best one is the checkpoint kept
     overfit: int = 0  # train and test on this many windows: proves the wiring, nothing else
     device: str = "auto"
@@ -120,7 +132,7 @@ def evaluate(policy: Policy, data: Windows, device: torch.device, batch: int = 1
     share = lambda ok, where: float(ok[where].mean()) if where.any() else 0.0  # noqa: E731
     by_command = {}
     # the same numbers per command: one can hide the other
-    for name, code in (("go", GO), ("break", BREAK), ("warp", WARP)):
+    for name, code in (("go", GO), ("break", BREAK), ("warp", WARP), ("attack", ATTACK), ("use", USE)):
         ticks, cam_ticks = c["command"] == code, c["command_cam"] == code
         by_command |= {
             f"{name}_key_change_acc": share(c["keys"] == c["keys_true"], key_changed & ticks[:, None]),
@@ -146,6 +158,43 @@ def evaluate(policy: Policy, data: Windows, device: torch.device, batch: int = 1
     }  # fmt: skip
 
 
+MOVED = 0.4  # blocks: less than this over the ticks ahead and the player was not on their way anywhere yet
+
+
+def settle(arrays: dict[str, np.ndarray], within: int) -> int:
+    """GO ticks on which the player did not move for the next `within` ticks get the goal "stay here".
+
+    The carrot looks two seconds ahead, so a player who looks around for a second and then walks has a goal
+    six blocks off while standing still: on a third of the ticks with a goal over a block away no key to move
+    is down. A policy that learns that stands about for a third of every walk it is sent on. With this the
+    goal appears a moment before the player sets off, as it does when a plan gives it."""
+    speed = np.linalg.norm(arrays["self"][:, [0, 2]].astype(np.float32), axis=1) / 4.0  # blocks a tick, level
+    total = np.concatenate([[0.0], np.cumsum(speed)])
+    rows = np.arange(len(speed))
+    ahead = total[np.minimum(rows + within, len(speed) - 1) + 1] - total[rows + 1]
+    waiting = (arrays["goal_type"] == GO) & (ahead < MOVED)
+    stay = np.zeros(arrays["goal"].shape[1], dtype=arrays["goal"].dtype)
+    stay[[0, 1, 7]] = 1.0  # a goal, at no distance, straight ahead
+    arrays["goal"][waiting] = stay
+    arrays["goal"][waiting, 8] = -arrays["self"][waiting, 3]  # level with the feet: the tilt left is the pitch
+    return int(waiting.sum())
+
+
+def suit(arrays: dict[str, np.ndarray], free: bool, general: bool, wait: int = 0) -> None:
+    """A loaded session as the kind of policy being trained is to see it."""
+    if wait:
+        settle(arrays, wait)
+    free_goal, free_type = arrays.pop("free_goal"), arrays.pop("free_type")
+    if free:
+        arrays["goal"], arrays["goal_type"] = free_goal, free_type
+    else:
+        arrays["far"] = np.zeros_like(arrays["far"])  # told what to do each tick, it is not told where to
+    if not general:  # a policy of the first interface knows three commands: the others' ticks are not its to learn
+        other = arrays["goal_type"] > WARP
+        arrays["valid"] &= ~other
+        arrays["goal_type"][other], arrays["goal"][other], arrays["aim"][other] = GO, 0.0, 0.0
+
+
 def train(run: Run, config: Config = Config()) -> dict[str, float]:  # noqa: B008
     torch.manual_seed(run.seed)
     torch.set_num_threads(run.threads)
@@ -154,15 +203,18 @@ def train(run: Run, config: Config = Config()) -> dict[str, float]:  # noqa: B00
     if not folders:
         raise SystemExit(f"no extracted sessions under {run.features}; run `hka extract` first")
     vocab = build_vocab(folders, plain=not run.shaped)
-    vocab["commands"] = BREAK if run.free else WARP  # the highest command it was trained on: playing gives no other
+    general = config.interface >= 2
+    # the highest command it was trained on: playing gives no other
+    vocab["commands"] = BREAK if run.free else (USE if general else WARP)
     vocab["free"] = run.free
-    sessions = [load_session(folder, vocab) for folder in folders]
+    cache = cache_for(run.cache, vocab) if run.cache else None  # before anything else goes into the vocabulary
+    vocab["settle"] = run.settle  # travels with the checkpoint: learning on from it has to label the same way
+    sessions = [load_session(folder, vocab, cache) for folder in folders]
+    left_out = [index for index, name in enumerate(vocab["blocks"]) if name in run.without]
     for arrays in sessions:
-        free_goal, free_type = arrays.pop("free_goal"), arrays.pop("free_type")
-        if run.free:
-            arrays["goal"], arrays["goal_type"] = free_goal, free_type
-        else:
-            arrays["far"] = np.zeros_like(arrays["far"])  # told what to do each tick, it is not told where to
+        suit(arrays, run.free, general, run.settle)
+        if left_out:
+            arrays["valid"] &= ~((arrays["goal_type"] == BREAK) & np.isin(arrays["goal_kind"], left_out))
     if run.blind:
         vocab["blind"] = True  # travels with the checkpoint: playing has to hide the same things
         for arrays in sessions:
@@ -172,13 +224,17 @@ def train(run: Run, config: Config = Config()) -> dict[str, float]:  # noqa: B00
     learn = [w for w in every if not w.validation]
     if run.overfit:
         learn = held_out = learn[: run.overfit]
-    train_set = Windows(sessions, learn, run.length, config.horizon)
+    learn = learn[: max(int(len(learn) * run.share), 1)]
+    anonymous = archetypes(vocab)
+    train_set = Windows(sessions, learn, run.length, config.horizon, run.hide if general else 0.0, anonymous, run.seed,
+                        run.deal if general else 0.0)  # fmt: skip
     val_set = Windows(sessions, held_out, run.length, config.horizon)
+    nameless = Windows(sessions, held_out, run.length, config.horizon, 1.0, anonymous)  # the same, every name hidden
     print(f"{len(folders)} sessions, {len(learn)} training windows, {len(held_out)} held out, on {device}")
 
     policy = Policy(config).to(device)
     with torch.no_grad():  # the lazy layer takes its size from a first batch
-        policy({k: v[None].to(device) for k, v in train_set[0].items() if k in OBSERVATION})
+        policy({k: v[None].to(device) for k, v in train_set[0].items() if k in INPUTS})
     optimiser = torch.optim.AdamW(policy.parameters(), lr=run.lr, weight_decay=0.01)
     schedule = torch.optim.lr_scheduler.OneCycleLR(optimiser, run.lr, total_steps=run.steps, pct_start=0.05)
     rng = torch.Generator().manual_seed(run.seed)
@@ -187,6 +243,10 @@ def train(run: Run, config: Config = Config()) -> dict[str, float]:  # noqa: B00
     run.out.mkdir(parents=True, exist_ok=True)
     def check(step: int, best: float) -> tuple[dict[str, float], float]:
         result = evaluate(policy, val_set, device, run.batch)
+        if not run.overfit:  # how much of that is left when no block, item or entity has a name
+            hidden = evaluate(policy, nameless, device, run.batch)
+            shown = ("loss", "key_change_acc", "turn_direction_acc", "slot_change_acc", "break_key_change_acc")
+            result |= {f"nameless_{key}": hidden[key] for key in shown}
         print(f"step {step:5d}  held out: " + "  ".join(f"{k} {v:.3f}" for k, v in result.items()), flush=True)
         saved = {"model": policy.state_dict(), "config": config.to_dict(), "vocab": vocab,
                  "metrics": result, "steps": step}  # fmt: skip

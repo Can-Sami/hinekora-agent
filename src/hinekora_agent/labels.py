@@ -16,8 +16,16 @@ import numpy as np
 from .geometry import EYE, EYE_SNEAKING
 from .world import bare
 
-GO, BREAK, WARP = 1, 2, 3
+GO, BREAK, WARP, ATTACK, USE = 1, 2, 3, 4, 5
+# what a command is made of, so a new one shares what it has in common with the others: BREAK and ATTACK are
+# both "left-click it until it is gone", WARP and USE both "right-click with this item"
+VERB = {GO: 1, BREAK: 2, ATTACK: 2, WARP: 3, USE: 3}  # 1 go, 2 hit, 3 use
+NOTHING, POINT, BLOCK, ENTITY = 0, 1, 2, 3  # what the command is aimed at
 WARP_ITEM = "ASPECT_OF_THE_VOID"
+ATTACK_LEAD = 20  # ticks before a hit that are already about it: turning to the mob, closing in
+ATTACK_GAP = 30  # ticks between two hits on one mob that are still the same fight
+USE_LEAD = 10  # ticks before a right-click that are already about it: taking the item out
+NOT_MOBS = ("player", "armor_stand", "item", "item_frame", "minecart", "painting", "interaction")
 WARP_LEAD = 20  # ticks before the click that are already about the teleport: taking the item out, aiming
 WARP_LAG = 8  # ticks the server may take to answer the click
 WARP_JUMP = 3.0  # blocks in one tick that only a teleport covers
@@ -36,6 +44,19 @@ class Goal:
     point: tuple[float, float, float]  # GO, WARP: the feet position to reach; BREAK: the block's centre
     block: tuple[int, int, int] | None = None
     kind: str = ""  # BREAK: the block id
+    slot: int = -1  # the hotbar slot to do it with (the drill, the sword, the item to click); -1: whatever is held
+    entity: int | None = None  # ATTACK, or a USE on a mob or an NPC: its id; where it is comes from the tick
+    # BREAK, or a USE on a block: where to stand for it (feet), a place it can be hit from. The player gets
+    # there without it ever being a command of its own; None leaves it to the policy
+    stand: tuple[float, float, float] | None = None
+
+    @property
+    def target(self) -> int:
+        if self.entity is not None:
+            return ENTITY
+        if self.block is not None:
+            return BLOCK
+        return NOTHING if self.command == USE else POINT
 
 
 @dataclass(frozen=True)
@@ -45,6 +66,8 @@ class Break:
     tick: int
     pos: tuple[int, int, int]
     kind: str  # block id before it broke
+    slot: int = -1  # the hotbar slot it was mined with
+    stood: tuple[float, float, float] | None = None  # where the player stood on its last hit
 
 
 def find_breaks(ticks: Iterable[dict]) -> list[Break]:
@@ -58,15 +81,17 @@ def find_breaks(ticks: Iterable[dict]) -> list[Break]:
     behaviour up to it was still the player going for that block.
     """
     breaks: list[Break] = []
-    dug: dict[tuple[int, int, int], tuple[int, str]] = {}  # block -> the last tick it was dug on, what it was
+    # block -> the last tick it was dug on, what it was, the slot it was dug with, where the player stood
+    dug: dict[tuple[int, int, int], tuple] = {}
     for index, tick in enumerate(ticks):
         for event in tick.get("ev", ()):
             if event["k"] == "blk" and (seen := dug.pop(tuple(event["b"]), None)):
                 if index - seen[0] <= BREAK_LAG and bare(event["id"]) != seen[1]:
-                    breaks.append(Break(seen[0] + 1, tuple(event["b"]), seen[1]))
+                    breaks.append(Break(seen[0] + 1, tuple(event["b"]), *seen[1:]))
         dig, look = tick.get("dig"), tick.get("look")
         if dig and "auto" not in tick and look and look.get("b") == dig["b"]:
-            dug[tuple(dig["b"])] = (index, bare(look["id"]))
+            stood = tuple(tick["p"]) if "p" in tick else None
+            dug[tuple(dig["b"])] = (index, bare(look["id"]), tick.get("slot", -1), stood)
         if index % 200 == 0:
             dug = {block: seen for block, seen in dug.items() if index - seen[0] <= BREAK_LAG}
     return sorted(breaks, key=lambda found: found.tick)
@@ -76,9 +101,11 @@ def slim(ticks: Iterable[dict]) -> list[dict]:
     """The few fields the labels are read from, so a whole session fits in memory."""
     out = []
     for tick in ticks:
-        kept = {key: tick[key] for key in ("p", "snk", "dig", "look", "auto") if key in tick}
+        kept = {key: tick[key] for key in ("p", "r", "snk", "dig", "look", "auto", "slot") if key in tick}
         kept["use"] = "use" in tick.get("km", ())
-        kept["ev"] = [event for event in tick.get("ev", ()) if event["k"] in ("blk", "world", "gap", "held")]
+        kept["atk"] = "attack" in tick.get("km", ())
+        kept["ev"] = [event for event in tick.get("ev", ())
+                      if event["k"] in ("blk", "world", "gap", "held", "screen")]  # fmt: skip
         out.append(kept)
     return out
 
@@ -89,6 +116,76 @@ class Warp:
 
     click: int
     land: int
+    slot: int = -1  # the hotbar slot the item was in
+
+
+@dataclass(frozen=True)
+class Fight:
+    """The player hit one mob from `first` to `last`, a click each time, with what was in `slot`."""
+
+    first: int
+    last: int
+    entity: int
+    kind: str  # the mob's type
+    slot: int
+    hits: int = 1
+
+
+@dataclass(frozen=True)
+class Use:
+    """The player right-clicked on this tick with the item in `slot`, at a block, a mob or nothing."""
+
+    tick: int
+    slot: int
+    item: str
+    block: tuple[int, int, int] | None = None
+    kind: str = ""
+    entity: int | None = None
+
+
+def find_fights(ticks: list[dict]) -> list[Fight]:
+    """Left-clicks on a mob, a click that begins with the crosshair on it; clicks on the same mob with no
+    long gap between are one fight. Holding the button while the view sweeps over a mob is not a hit: mining
+    does that all day. Players and name tags are left out, and so is whatever a macro clicked."""
+    fights: list[Fight] = []
+    was_down, screen = False, False
+    for index, tick in enumerate(ticks):
+        for event in tick["ev"]:
+            if event["k"] == "screen":
+                screen = event["v"] is not None
+        down = tick["atk"] and "p" in tick and not screen
+        look = tick.get("look") or {}
+        if down and not was_down and "e" in look and look.get("t") not in NOT_MOBS and "auto" not in tick:
+            last = fights[-1] if fights else None
+            if last and last.entity == look["e"] and index - last.last <= ATTACK_GAP:
+                fights[-1] = Fight(last.first, index, last.entity, last.kind, last.slot, last.hits + 1)
+            else:
+                fights.append(Fight(index, index, look["e"], look.get("t", ""), tick.get("slot", -1)))
+        was_down = down
+    return fights
+
+
+def find_uses(ticks: list[dict], warps: list[Warp] = ()) -> list[Use]:
+    """Right-clicks that are not a teleport: an ability, a menu item, an NPC, a chest. What the click was at
+    is what the crosshair was on; a click at nothing is still a click with that item."""
+    teleports = {warp.click for warp in warps}
+    uses: list[Use] = []
+    held, was_down, screen = "", False, False
+    for index, tick in enumerate(ticks):
+        for event in tick["ev"]:
+            if event["k"] == "held":
+                item = event["v"] or {}
+                held = item.get("sb") or item.get("id") or ""
+            elif event["k"] == "screen":
+                screen = event["v"] is not None
+        down = tick["use"] and "p" in tick and not screen
+        if down and not was_down and "auto" not in tick and index not in teleports and held != WARP_ITEM:
+            look = tick.get("look") or {}
+            block = tuple(look["b"]) if "b" in look else None
+            uses.append(Use(index, tick.get("slot", -1), held, block, bare(look.get("id", "")) if block else "",
+                            look.get("e")))  # fmt: skip
+        was_down = down
+    return uses
 
 
 def find_warps(ticks: list[dict]) -> list[Warp]:
@@ -108,15 +205,17 @@ def find_warps(ticks: list[dict]) -> list[Warp]:
                 if "p" not in here or "p" not in there or any(e["k"] in ("world", "gap") for e in there["ev"]):
                     break
                 if np.linalg.norm(np.subtract(there["p"], here["p"])) > WARP_JUMP:
-                    warps.append(Warp(index, after + 1))
+                    warps.append(Warp(index, after + 1, tick.get("slot", -1)))
                     last = after
                     break
         was_down = down
     return warps
 
 
-def find_goals(ticks: list[dict], breaks: list[Break], warps: list[Warp] = ()) -> list[Goal | None]:
-    """One goal per tick; None where there is no player."""
+def find_goals(ticks: list[dict], breaks: list[Break], warps: list[Warp] = (), fights: list[Fight] = (),
+               uses: list[Use] = ()) -> list[Goal | None]:  # fmt: skip
+    """One goal per tick; None where there is no player. A block being mined keeps its ticks from a teleport
+    or a fight; a right-click takes the few ticks before it from anything but a teleport."""
     count = len(ticks)
     pos = np.full((count, 3), np.nan)
     eye = np.full((count, 3), np.nan)
@@ -138,14 +237,14 @@ def find_goals(ticks: list[dict], breaks: list[Break], warps: list[Warp] = ()) -
         while (start > low and episode[start - 1] == episode[found.tick - 1]
                and np.linalg.norm(eye[start - 1] - centre) <= REACH):  # fmt: skip
             start -= 1
-        goal = Goal(BREAK, tuple(centre.tolist()), found.pos, found.kind)
+        goal = Goal(BREAK, tuple(centre.tolist()), found.pos, found.kind, found.slot, stand=found.stood)
         for index in range(start, found.tick):
             goals[index] = goal
         taken[start : found.tick] = True
         previous = found.tick
     previous = 0
     for warp in warps:  # a block being mined keeps its ticks
-        goal = Goal(WARP, tuple(pos[warp.land].tolist()))
+        goal = Goal(WARP, tuple(pos[warp.land].tolist()), slot=warp.slot)
         start = max(warp.click - WARP_LEAD, previous)
         while start < warp.click and (episode[start] != episode[warp.click] or not here[start]):
             start += 1
@@ -154,8 +253,28 @@ def find_goals(ticks: list[dict], breaks: list[Break], warps: list[Warp] = ()) -
                 goals[index] = goal
         taken[start : warp.land] = True  # no walk's goal lies beyond a teleport
         previous = warp.land
+    previous = 0
+    for fight in fights:  # where the mob is comes from each tick: it moves
+        goal = Goal(ATTACK, tuple(pos[fight.first].tolist()), kind=fight.kind, slot=fight.slot, entity=fight.entity)
+        start = max(fight.first - ATTACK_LEAD, previous)
+        for index in range(start, fight.last):
+            if not taken[index] and here[index] and episode[index] == episode[fight.first]:
+                goals[index] = goal
+        taken[start : fight.last] = True  # the walk before it ends where the fight began
+        previous = fight.last
+    claimed = taken.copy()
+    for use in uses:
+        point = tuple(v + 0.5 for v in use.block) if use.block else tuple(pos[use.tick].tolist())
+        stand = tuple(pos[use.tick].tolist()) if use.block or use.entity is not None else None
+        goal = Goal(USE, point, use.block, use.kind, use.slot, use.entity, stand)
+        for index in range(max(use.tick - USE_LEAD, 0), use.tick):
+            warping = goals[index] is not None and goals[index].command == WARP
+            if here[index] and episode[index] == episode[use.tick] and not warping:
+                goals[index] = goal
+                claimed[index] = True
+                taken[index] |= goal.target != NOTHING  # a walk up to a chest ends there; an ability stops no walk
     target = _carrots(pos, here, episode, taken)
-    for index in np.flatnonzero(here & ~taken).tolist():
+    for index in np.flatnonzero(here & ~claimed).tolist():
         goals[index] = Goal(GO, tuple(pos[target[index]].tolist()))
     return goals
 

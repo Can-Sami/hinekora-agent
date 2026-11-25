@@ -6,7 +6,7 @@ import threading
 import numpy as np
 import torch
 
-from hinekora_agent import features, labels
+from hinekora_agent import features, labels, live
 from hinekora_agent.live import Decode, Live, Sequencer, block_names, load_policy, serve
 from hinekora_agent.session import read_ticks
 from hinekora_agent.train import Run, train
@@ -85,6 +85,41 @@ def test_served_over_a_socket(session, tmp_path):
         assert set(reply) == {"keys", "slot", "yaw", "pitch", "goal"} and reply["goal"][0] == labels.BREAK
 
 
+class _Game:
+    """Stands in for the socket: the lines the game sends, and what was answered."""
+
+    def __init__(self, lines: list[dict]) -> None:
+        self.lines = iter(json.dumps(line).encode() + b"\n" for line in lines)
+        self.answers: list[dict] = []
+
+    def readline(self) -> bytes:
+        return next(self.lines, b"")
+
+    def __iter__(self):
+        return self.lines
+
+    def write(self, line: bytes) -> None:
+        self.answers.append(json.loads(line))
+
+    def flush(self) -> None:
+        pass
+
+
+def test_what_the_game_says_to_go_for_is_what_is_gone_for(session, tmp_path):
+    policy, vocab = load_policy(_checkpoint(session, tmp_path))
+    ticks = list(read_ticks(session))[:25]
+
+    def last_command(hello: dict) -> int:
+        game = _Game([hello, *ticks])
+        live._play(game, policy, vocab, ["glacite"], Decode())
+        return game.answers[-1]["goal"][0]
+
+    assert last_command({"hello": 1, "kinds": ["tungsten"]}) == labels.BREAK  # the ore of the session is tungsten
+    assert last_command({"hello": 1, "kinds": ["minecraft:infested_cobblestone"]}) == labels.BREAK  # by block id
+    assert last_command({"hello": 1}) == labels.GO  # a game that does not say: --kind, and there is no glacite
+    assert last_command({"hello": 1, "kinds": [], "mobs": ["zombie"]}) == labels.GO  # told to mine nothing
+
+
 def test_flow_keeps_a_turn_to_one_side_where_sampling_shakes(session, tmp_path):
     policy, vocab = load_policy(_checkpoint(session, tmp_path))
     unsure = torch.zeros(21)  # every turn as likely as any other
@@ -116,10 +151,10 @@ def test_sequencer_teleports_down_a_long_open_way_and_plans_again_where_it_lands
     assert walk.command == labels.GO and len(sequencer.way) > 14  # nothing to teleport with
     sequencer.can_warp = True
     warp = sequencer.goal(world, _tick(1, p=[8.5, 65.0, 2.5]))
-    assert warp.command == labels.WARP and warp.point == (8.5, 65.0, 11.5)  # ten blocks from the eye, no further
+    assert warp.command == labels.WARP and warp.point == (8.5, 65.0, 13.5)  # twelve blocks from the eye, no further
     assert sequencer.goal(world, _tick(2, p=[8.5, 65.0, 3.0])).point == warp.point  # it stays the goal
-    landed = sequencer.goal(world, _tick(3, p=[8.5, 65.0, 11.5]))
-    assert sequencer.warps == 1 and landed.command == labels.GO  # nine blocks left: walked
+    landed = sequencer.goal(world, _tick(3, p=[8.5, 65.0, 13.5]))
+    assert sequencer.warps == 1 and landed.command == labels.GO  # seven blocks left: walked
 
     stuck = Sequencer(block_names(["tungsten"]))
     stuck.can_warp = True

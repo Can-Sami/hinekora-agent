@@ -9,14 +9,14 @@ SCHEMA = 2
 
 
 def load_meta(session: Path) -> dict:
-    return json.loads((session / "meta.json").read_text())
+    return json.loads((session / "meta.json").read_text(encoding="utf-8"))
 
 
 def read_ticks(session: Path) -> Iterator[dict]:
     """Every tick of every segment in order. A segment cut off by a crash ends early, silently."""
     for segment in sorted(session.glob("ticks-*.jsonl.gz")):
         try:
-            with gzip.open(segment, "rt") as lines:
+            with gzip.open(segment, "rt", encoding="utf-8") as lines:  # Windows would guess cp1252
                 for line in lines:
                     yield json.loads(line)
         except (EOFError, json.JSONDecodeError):

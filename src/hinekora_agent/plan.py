@@ -29,33 +29,54 @@ class Ground:
         self._flooded: tuple | None = None
         self._steps = stand
 
-    def _step(self, frontier: np.ndarray) -> np.ndarray:
-        """Every cell one move away from a cell in `frontier`."""
+    def _step(self, frontier: np.ndarray, box: tuple[slice, slice, slice] = (slice(None),) * 3) -> np.ndarray:
+        """Every cell one move away from a cell in `frontier`, which is the part `box` of the cube."""
+        stand, above = self.stand[box], self.above[(slice(None), *box)]
         out = np.zeros_like(frontier)
-        jump = frontier & self.above[1]
+        jump = frontier & above[1]
         for dz, dx in MOVES:
             moved = np.roll(frontier, (dz, dx), (1, 2))
             out |= moved
             out[1:] |= np.roll(jump, (dz, dx), (1, 2))[:-1]
             for k in range(1, DROP + 1):  # a drop of k: the column it falls through is open
-                out[:-k] |= moved[k:] & self.above[k][:-k]
-        return out & self.stand
+                out[:-k] |= moved[k:] & above[k][:-k]
+        return out & stand
 
     def _flood(self, start: tuple[int, int, int], limit: int) -> np.ndarray:
         """Moves from `start` to every cell within `limit` moves, -1 where there is no way. Kept for the
-        next call: finding a way to each of several blocks is then one flood, not one each."""
+        next call: finding a way to each of several blocks is then one flood, not one each.
+
+        Each step is worked out only in the box the last one reached, grown by what one move can cover: a
+        step over the whole cube every time was most of the 50 ms a tick that plans took."""
         if self._flooded != (start, limit):
+            side = len(self.stand)
             steps = np.full(self.stand.shape, -1, dtype=np.int32)
             steps[start] = 0
-            frontier = np.zeros_like(self.stand)
-            frontier[start] = True
+            low, high = np.array(start), np.array(start) + 1  # the cells reached last are in [low, high)
+            frontier = np.ones((1, 1, 1), dtype=bool)
             for count in range(1, limit + 1):
-                frontier = self._step(frontier) & (steps < 0)
-                if not frontier.any():
+                grown_low = np.maximum(low - (DROP, 1, 1), 0)  # a move goes one to the side, one up, DROP down
+                grown_high = np.minimum(high + 1, side)
+                wider = np.zeros(tuple(grown_high - grown_low), dtype=bool)
+                at = tuple(slice(a, b) for a, b in zip(low - grown_low, high - grown_low, strict=True))
+                wider[at] = frontier
+                box = tuple(slice(a, b) for a, b in zip(grown_low, grown_high, strict=True))
+                reached = self._step(wider, box) & (steps[box] < 0)
+                if not reached.any():
                     break
-                steps[frontier] = count
+                steps[box][reached] = count
+                cells = np.argwhere(reached)
+                low, high = grown_low + cells.min(0), grown_low + cells.max(0) + 1
+                frontier = reached[tuple(slice(a, b) for a, b in zip(cells.min(0), cells.max(0) + 1, strict=True))]
             self._flooded, self._steps = (start, limit), steps
         return self._steps
+
+    def steps(self, start: tuple[int, int, int], limit: int = 96) -> np.ndarray:
+        """Moves from `start` to every cell, -1 where there is no way within `limit`. Nothing if `start` is no
+        place to stand."""
+        if not self.stand[start]:
+            return np.full(self.stand.shape, -1, dtype=np.int32)
+        return self._flood(start, limit)
 
     def reached(self, start: tuple[int, int, int], limit: int = 96) -> np.ndarray:
         """Every cell [n, 3] there is a way to from `start`, itself included."""

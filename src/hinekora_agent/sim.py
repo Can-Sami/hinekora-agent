@@ -23,14 +23,16 @@ from .labels import WARP_ITEM, find_breaks, slim
 from .live import ALIASES, WARM_UP, Decode, Live
 from .model import Policy
 from .session import load_meta, read_ticks
-from .world import World, in_pane
+from .world import World
 
 HALF, HEIGHT = 0.3, 1.8
 GRAVITY, DRAG = 0.08, 0.98
 SLIP = 0.6 * 0.91  # what is left of the speed after a tick on the ground
 REACH = 4.5
 STEP = 0.6  # blocks a walker goes up without jumping
-WARP_RANGE = 10.0  # blocks the Aspect of the Void carries, about what the recordings show
+# blocks the Aspect of the Void carries. Over the 1543 teleports recorded the landing is 11.7 blocks from the
+# eye in the middle and 12.6 at most (95%): it was 10 here, so every simulated teleport fell two blocks short
+WARP_RANGE = 12.0
 WARP_LAG = 3  # ticks before the server answers the click, as in the recordings
 GONE = "minecraft:bedrock"  # what Hypixel leaves where an ore was
 TRAVEL_MAX = 80.0  # blocks: further than this the player did not get there on foot
@@ -113,16 +115,11 @@ class Sim:
         player = self.player
         eye = player.pos + (0.0, geo.EYE_SNEAKING if self.sneaking else geo.EYE, 0.0)  # sneaking lowers the eye
         heading = geo.direction(np.array(player.yaw), np.array(player.pitch))
-        for distance in np.arange(0.025, REACH, 0.025):
-            point = eye + heading * distance
-            cell = tuple(int(v) for v in np.floor(point))
-            block = self.world.block(*cell)
-            reach = self.world.pane(*cell)
-            if reach is not None and not in_pane(reach, point[0] - cell[0], point[2] - cell[2]):
-                continue  # past the pane's edge: the crosshair is on whatever is behind it
-            if not self.world.open()[block]:
-                return {"b": list(cell), "id": self.world.names[block], "f": "north", "d": round(float(distance), 2)}
-        return None
+        found = self.world.sight(eye, heading, REACH)
+        if found is None:
+            return None
+        cell, block, distance = found
+        return {"b": list(cell), "id": self.world.names[block], "f": "north", "d": round(distance, 2)}
 
     def _warp(self) -> list[float] | None:
         """The teleport: straight ahead from the eye until something solid or the item's range, feet on the
@@ -216,6 +213,7 @@ class Start:
     human_ticks: int = 0  # travel only: how long the player took to come within reach of it
     route: tuple[tuple[float, float, float], ...] = ()  # travel only: where the player went, as a guide would draw it
     break_ticks: int = 15  # how long the player's own blocks took here: it depends on the block and on their gear
+    tool: int = -1  # the hotbar slot the player mined with
 
 
 def family(kind: str) -> tuple[str, ...]:
@@ -236,7 +234,8 @@ def find_starts(session: Path, ticks: int, every: int = 4, travel: float = 0.0, 
         tick = found.tick - 100
         unseen = (tick // MINUTE) % VAL_EVERY == VAL_EVERY - 1
         ahead = (at > tick) & (at <= tick + ticks)
-        start = Start(session, tick, family(found.kind), int(ahead.sum()), break_ticks=int(np.median(took[ahead])))
+        start = Start(session, tick, family(found.kind), int(ahead.sum()), break_ticks=int(np.median(took[ahead])),
+                      tool=found.slot)  # fmt: skip
         if travel:
             tick = breaks[index - 1].tick + 5 if index else 0
             unseen = (tick // MINUTE) % VAL_EVERY == VAL_EVERY - 1
@@ -279,6 +278,7 @@ def rollouts(policy: Policy, vocab: dict, starts: list[Start], ticks: int, decod
             start = waiting.pop(0)
             live = Live(policy, vocab, start.kinds, base.entity_range, decode or Decode(), seed)
             live.extractor = copy.deepcopy(base)
+            live.sequencer.tool = start.tool if start.tool >= 0 else None
             running.append((start, live))
         if running and index == running[0][0].tick and "p" in tick:
             start, live = running.pop(0)

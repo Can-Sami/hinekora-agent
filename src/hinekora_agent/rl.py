@@ -22,14 +22,14 @@ import numpy as np
 import torch
 
 from .actions import KEYS, PITCH_MAX, YAW_MAX, to_bin
-from .dataset import Windows, load_session, windows
+from .dataset import Windows, archetypes, cache_for, load_session, windows
 from .features import OBSERVATION, Extractor
 from .labels import BREAK, WARP_ITEM
-from .live import WARM_UP, Decode, Live, load_policy
+from .live import ALONE, WARM_UP, Decode, Live, load_policy
 from .model import Config, Policy
 from .session import find_sessions, load_meta, read_ticks
 from .sim import LEAD, Player, Sim, find_starts
-from .train import WEIGHTS, losses
+from .train import WEIGHTS, losses, suit
 
 CHUNKS = 4  # chunks each way of the player kept in a snapshot: further than a try gets, plus what it sees
 PLAIN = ("t", "p", "v", "r", "og", "spr", "snk", "slot", "hc", "vc", "wet", "hurt", "km", "dig")
@@ -249,23 +249,25 @@ def improve(args) -> None:
     device = torch.device(args.device)
     saved = torch.load(args.start, map_location="cpu", weights_only=True)
     vocab, config = saved["vocab"], Config(**saved["config"])
-    pool = multiprocessing.get_context("fork").Pool(args.workers)  # before the GPU is touched: the workers play on CPU
+    # before the GPU is touched: the workers play on CPU. Windows has no fork; a worker loads the checkpoint itself
+    start = "fork" if "fork" in multiprocessing.get_all_start_methods() else "spawn"
+    pool = multiprocessing.get_context(start).Pool(args.workers)
     policy = Policy(config)
     policy.load_state_dict(saved["model"])
     policy.to(device)
-    human = [load_session(folder.parent, vocab) for folder in sorted(args.features.glob("*/features.npz"))]
+    cache = cache_for(args.cache, vocab) if args.cache else None
+    human = [load_session(folder.parent, vocab, cache) for folder in sorted(args.features.glob("*/features.npz"))]
     for arrays in human:
-        arrays.pop("free_goal"), arrays.pop("free_type")
-        arrays["far"] = np.zeros_like(arrays["far"])
+        suit(arrays, False, config.interface >= 2, args.settle or vocab.get("settle", 0))
         arrays["weight"] = np.ones(len(arrays["valid"]), dtype=np.float32)
     learn = [w for w in windows(human, 128, 64) if not w.validation]
     train_snaps = sorted(args.snapshots.glob("train/*.npz"))
     test_snaps = sorted(args.snapshots.glob("test/*.npz"))
     skip = max(len(train_snaps) // args.starts, 1) if args.starts else 1  # each round takes other starts
-    explore = [Decode(camera=camera, temperature=args.temperature, hold=0.8, sharpen=args.sharpen)
+    explore = [Decode(camera=camera, temperature=args.temperature, hold=0.8, sharpen=args.sharpen, **ALONE)
                for camera in args.cameras for _ in range(args.tries)]  # fmt: skip
     if args.teach:
-        explore = [Decode()] * args.tries  # as it will play
+        explore = [Decode(**ALONE)] * args.tries  # left alone: the ticks it stalls on are the ones to teach
     optimiser = torch.optim.AdamW(policy.parameters(), lr=args.lr, weight_decay=0.01)
     args.out.mkdir(parents=True, exist_ok=True)
     checkpoint = args.out / "round-0.pt"
@@ -296,9 +298,12 @@ def improve(args) -> None:
             sessions = human + own
             chosen = learn + [dataclasses.replace(w, session=w.session + len(human)) for w in windows(own, 128, 64)
                               if own[w.session]["weight"][w.start : w.stop].any()]  # fmt: skip
-            data = Windows(sessions, chosen, 128, config.horizon)
+            hide = args.hide if config.interface >= 2 else 0.0
+            data = Windows(sessions, chosen, 128, config.horizon, hide, archetypes(vocab), args.seed + number,
+                           0.5 if config.interface >= 2 else 0.0)  # fmt: skip
+            # loader workers are forked where that exists; a spawned one would be handed every session again
             loader = torch.utils.data.DataLoader(data, batch_size=args.batch, shuffle=True, generator=rng,
-                                                 num_workers=4)  # fmt: skip
+                                                 num_workers=4 if start == "fork" else 0)  # fmt: skip
             policy.train()
             step, total = 0, 0.0
             while step < args.steps:
@@ -349,6 +354,9 @@ def main() -> None:
     better.add_argument("--sharpen", type=float, default=1.5, help="of the keys while trying")
     better.add_argument("--starts", type=int, default=0, help="use about this many of the training starts")
     better.add_argument("--ticks", type=int, default=400)
+    better.add_argument("--hide", type=float, default=0.5, help="share of windows with names hidden (interface 2)")
+    better.add_argument("--settle", type=int, default=0, help="as `hka train --settle`, if the start does not say")
+    better.add_argument("--cache", type=Path, help="as `hka train --cache`")
     better.add_argument("--workers", type=int, default=20)
     better.add_argument("--device", default="cuda")
     better.add_argument("--seed", type=int, default=0)

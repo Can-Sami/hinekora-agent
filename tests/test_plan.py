@@ -56,7 +56,7 @@ def test_ways_to_several_blocks_share_one_flood_and_the_nearest_goal_wins():
     ground = Ground(_room(), AIR)
     floods = []
     step = ground._step
-    ground._step = lambda frontier: floods.append(1) or step(frontier)
+    ground._step = lambda *part: floods.append(1) or step(*part)
     near, far, none = (np.zeros((9, 9, 9), dtype=bool) for _ in range(3))
     near[3, 2, 4] = far[3, 6, 6] = True
     assert ground.path((3, 2, 2), far)[-1] == (3, 6, 6)
@@ -65,6 +65,26 @@ def test_ways_to_several_blocks_share_one_flood_and_the_nearest_goal_wins():
     assert ground.path((3, 2, 2), none) == []
     assert len(floods) == spent  # the later ways cost no new search
     assert ground.path((3, 3, 2), near)[0] == (3, 3, 2) and len(floods) > spent  # another start is a new one
+
+
+def test_the_flood_worked_out_box_by_box_is_the_flood_over_the_whole_cube():
+    rng = np.random.default_rng(0)
+    for _ in range(4):  # hills: every column one to five blocks high, with a few blocks hanging over them
+        tall = rng.integers(1, 6, (21, 21))
+        cube = (np.arange(21)[:, None, None] < tall[None]).astype(np.uint16)
+        cube[8:] = rng.random((13, 21, 21)) < 0.05
+        ground = Ground(cube, AIR)
+        start = (int(tall[10, 10]), 10, 10)
+        whole = np.full(cube.shape, -1, dtype=np.int32)  # the same search, a step over the whole cube each time
+        whole[start] = 0
+        frontier = np.zeros(cube.shape, dtype=bool)
+        frontier[start] = True
+        for count in range(1, 97):
+            frontier = ground._step(frontier) & (whole < 0)
+            if not frontier.any():
+                break
+            whole[frontier] = count
+        assert (ground.steps(start) == whole).all() and (whole > 0).sum() > 20
 
 
 def test_the_carrot_stops_at_the_corner_when_told_what_is_in_a_straight_line():
