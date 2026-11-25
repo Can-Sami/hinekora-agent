@@ -171,11 +171,12 @@ answer is the input for the next tick:
 ```
 
 `live.py` runs the same extractor as training on those lines, so there is no
-second copy of the features to keep in step. What to mine comes from the
-Agent's **Mine** setting in the game (`--kind` if the game does not say); `--mob zombie` sends it
-after mobs instead (as the recorder's `t` names them). The slot to mine with and the slot to fight
-with are the first tool and the first weapon on the hotbar, or `tool` and `weapon` in the game's
-first line. For the first second nothing is pressed while the chunks arrive.
+second copy of the features to keep in step. What to go for comes from the Agent's settings in the
+game, in its first line: **Mine** (a kind it knows by name, or any blocks picked there, or nothing),
+**Kill** (kinds of mob, as the recorder's `t` names them) and the hotbar slots of the tool and the
+weapon. `--kind` and `--mob` are for a game that does not say. With no slot given, the first drill,
+pickaxe or axe on the hotbar is the tool and the first sword the weapon. For the first second
+nothing is pressed while the chunks arrive.
 
 A tick takes about 5 ms on the Windows laptop (1 on the Mac) and a tick that plans up to 32. The game
 gives up at 100. Planning took up to 50, and 110 with every core busy on something else, until the

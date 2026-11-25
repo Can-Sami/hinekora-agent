@@ -669,10 +669,10 @@ def serve(checkpoint: Path, kinds: list[str], port: int = PORT, decode: Decode =
 
 def _play(stream, policy: Policy, vocab: dict, kinds: list[str], decode: Decode, mobs: tuple[str, ...] = ()) -> None:
     hello = json.loads(stream.readline() or "{}")
-    # the game's menu says what to mine; --kind and --mob are the fallback. With mobs to kill and no kind
-    # named, nothing is mined
+    # the game's menu says what to go for, and an empty list of kinds is its menu set to mine nothing; --kind
+    # and --mob are for a game that does not say. With mobs to kill and no kind named, nothing is mined
     mobs = tuple(hello.get("mobs") or mobs)
-    wanted = block_names(hello.get("kinds") or ([] if mobs and not kinds else kinds))
+    wanted = block_names(hello["kinds"] if "kinds" in hello else ([] if mobs and not kinds else kinds))
     live = Live(policy, vocab, wanted, float(hello.get("entityRadius", 24.0)), decode, mobs=mobs)
     for hand in ("tool", "weapon"):  # the slots, if the game says them
         if hello.get(hand) is not None:

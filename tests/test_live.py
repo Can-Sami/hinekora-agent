@@ -6,7 +6,7 @@ import threading
 import numpy as np
 import torch
 
-from hinekora_agent import features, labels
+from hinekora_agent import features, labels, live
 from hinekora_agent.live import Decode, Live, Sequencer, block_names, load_policy, serve
 from hinekora_agent.session import read_ticks
 from hinekora_agent.train import Run, train
@@ -83,6 +83,41 @@ def test_served_over_a_socket(session, tmp_path):
             stream.flush()
             reply = json.loads(stream.readline())
         assert set(reply) == {"keys", "slot", "yaw", "pitch", "goal"} and reply["goal"][0] == labels.BREAK
+
+
+class _Game:
+    """Stands in for the socket: the lines the game sends, and what was answered."""
+
+    def __init__(self, lines: list[dict]) -> None:
+        self.lines = iter(json.dumps(line).encode() + b"\n" for line in lines)
+        self.answers: list[dict] = []
+
+    def readline(self) -> bytes:
+        return next(self.lines, b"")
+
+    def __iter__(self):
+        return self.lines
+
+    def write(self, line: bytes) -> None:
+        self.answers.append(json.loads(line))
+
+    def flush(self) -> None:
+        pass
+
+
+def test_what_the_game_says_to_go_for_is_what_is_gone_for(session, tmp_path):
+    policy, vocab = load_policy(_checkpoint(session, tmp_path))
+    ticks = list(read_ticks(session))[:25]
+
+    def last_command(hello: dict) -> int:
+        game = _Game([hello, *ticks])
+        live._play(game, policy, vocab, ["glacite"], Decode())
+        return game.answers[-1]["goal"][0]
+
+    assert last_command({"hello": 1, "kinds": ["tungsten"]}) == labels.BREAK  # the ore of the session is tungsten
+    assert last_command({"hello": 1, "kinds": ["minecraft:infested_cobblestone"]}) == labels.BREAK  # by block id
+    assert last_command({"hello": 1}) == labels.GO  # a game that does not say: --kind, and there is no glacite
+    assert last_command({"hello": 1, "kinds": [], "mobs": ["zombie"]}) == labels.GO  # told to mine nothing
 
 
 def test_flow_keeps_a_turn_to_one_side_where_sampling_shakes(session, tmp_path):
