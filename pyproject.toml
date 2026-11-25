@@ -11,6 +11,15 @@ hka = "hinekora_agent.cli:main"
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.8"]
 
+[tool.uv.sources]
+# CUDA build on the Windows machine; macOS (MPS) and Linux CI keep the PyPI wheel
+torch = [{ index = "pytorch-cu134", marker = "sys_platform == 'win32'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu134"
+url = "https://download.pytorch.org/whl/cu134"
+explicit = true
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
