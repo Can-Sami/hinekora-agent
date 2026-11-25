@@ -8,6 +8,7 @@ with a point a few blocks along that way, and BREAK once the block is within rea
 
 import json
 import math
+import os
 import socket
 import time
 from dataclasses import dataclass
@@ -18,12 +19,12 @@ import torch
 
 from . import geometry as geo
 from .actions import KEYS, PITCH_MAX, YAW_MAX, bin_centres
-from .dataset import BLOCK_KEYS, MOTION, _lookup
-from .features import NEIGHBOURS, OBSERVATION, SHAPES, Extractor, _in_sight
-from .labels import BREAK, CARROT, FAR, GO, REACH, WARP, WARP_ITEM, WARP_JUMP, Goal
+from .dataset import BLOCK_KEYS, HELD, MOTION, _lookup, mark_goal
+from .features import AIM_REACH, DERIVED, INPUTS, NEIGHBOURS, SHAPES, Extractor, _in_sight, entity_kind, middle
+from .labels import ATTACK, BREAK, CARROT, FAR, GO, REACH, USE, WARP, WARP_ITEM, WARP_JUMP, Goal
 from .model import Config, Policy
 from .plan import Ground, carrot
-from .world import World
+from .world import AIR, World
 
 PORT = 25599
 WARM_UP = 20  # ticks before the first input: the chunks around the player arrive over the first few
@@ -31,13 +32,17 @@ CANDIDATES = 12  # nearest wanted blocks tried, in order, until one can be walke
 SIGHT = 24  # blocks each way the sequencer looks and plans in
 PATIENCE = 200  # ticks on one block, walking or mining, before trying another
 ASTRAY = 60  # ticks of BREAK without the crosshair on the block before trying another
+# ticks of BREAK with nothing of the block to hit from where the policy has put itself, before another is
+# tried; HKA_UNSEEN=0 waits as long as ASTRAY does, as before this was counted
+UNSEEN = int(os.environ.get("HKA_UNSEEN", "25"))
 REPLAN = 40  # ticks between plans for the same block: other players change the world too
 RETRY = 10  # ticks between looks around while there is nothing to mine
 WARP_MIN = 14  # steps of the way left before a teleport is worth taking the item out for
-WARP_NEAR, WARP_FAR = 6.0, 10.0  # blocks from the eye a teleport is aimed at; the item carries about ten
+WARP_NEAR, WARP_FAR = 6.0, 12.0  # blocks from the eye a teleport is aimed at; the item carries twelve
 WARP_PATIENCE = 40  # ticks to get one done
 WARP_REST = 100  # ticks without one after one that did not happen
 NEAR = 6  # blocks each way that matter for whether a block in reach is in view
+FIGHT = 6.0  # blocks from the eye a mob is fought from: the ATTACK ticks of the recordings begin about there
 SLOW = 0.05  # seconds a reply may take before it is logged; the game gives up after 0.1
 COLOURS = ("white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan",
            "purple", "blue", "brown", "green", "red", "black")  # fmt: skip
@@ -49,11 +54,26 @@ ALIASES = {
 }
 IDLE = {"keys": [], "yaw": 0.0, "pitch": 0.0}
 _KINDS = {"f": torch.float32, "u": torch.int64, "b": torch.bool}
+# what an item to mine with is called, for when nobody says which slot it is in
+TOOLS = ("DRILL", "PICKAXE", "GAUNTLET", "PICKONIMBUS", "_AXE", "TREECAPITATOR")
+WEAPONS = ("SWORD", "BLADE", "KATANA", "DAGGER", "SCYTHE", "CLEAVER", "HYPERION", "CLAYMORE")
+STEPS = ("fwd", "back", "left", "right", "jump")  # the keys that move the eye
+NUDGE_FROM, NUDGE_SPEED, NUDGE_ASIDE = 1.0, 0.03, 10.0  # blocks to the goal; blocks a tick; degrees off its bearing
+FACES = tuple(0.4 * np.array(side, dtype=np.float64) for side in NEIGHBOURS)  # a block's middle to inside each face
+# HKA_STRESS, a comma-separated list: play as if these had names the policy has never seen. "blocks": every
+# block; "scenery": every block but the kinds to mine; "items": every item; "ents": every kind of entity
+STRESS = "HKA_STRESS"
 
 
 def block_names(kinds: list[str]) -> tuple[str, ...]:
     """"tungsten" -> its blocks; a block id stands for itself."""
     return tuple(name for kind in kinds for name in ALIASES.get(kind, (kind,)))
+
+
+def _setting(name: str, default):
+    """A play-time setting: `HKA_<NAME>` from the environment if it is there. `cli.py` puts its flags there
+    before this module is first imported, so that the processes an exam starts play the same way."""
+    return type(default)(os.environ.get(f"HKA_{name}", default))
 
 
 @dataclass(frozen=True)
@@ -75,13 +95,47 @@ class Decode:
     keys: str = "sticky"
     sharpen: float = 1.5  # p^a / (p^a + (1-p)^a) before the draw
     switch: float = 0.3  # the chance another hotbar slot needs to be taken
+    # The helping hands (README): code that makes the input the policy stalls on. Each is off at 0, and
+    # `ALONE` is all of them off: what the policy does by itself.
+    # degrees: a teleport is not clicked while the landing is further than this to one side. The player clicks
+    # within 5 degrees of it 19 times in 20; the policy, left to it, clicks before it has turned. Off: held to
+    # 5 degrees it lands no nearer where the player did (30% within 3 blocks against 32%) and one time in
+    # seven never clicks
+    gate: float = _setting("GATE", 0.0)
+    # degrees: with the block or mob of the command in reach of a click, the crosshair off it by no more than
+    # this, and still off it after `patience` ticks, the turn is `share` of the way to the part of it that
+    # shows, whatever the policy says. Left alone the policy sits a degree off a block for seconds at a time,
+    # its expected turn too small to be a turn: this is the hand of the teaching (rl.teach) at play time, for
+    # any target a command can have
+    assist: float = _setting("ASSIST", 30.0)
+    patience: int = _setting("PATIENCE", 1)
+    share: float = _setting("SHARE", 0.6)
+    # ticks: told to GO somewhere over a block away and not moved for this long, the forward key goes down and
+    # the view turns to where it is told to go; walking into something it jumps. The policy sent on a short
+    # walk between two blocks stands, drill held, as the player did for a moment before each one
+    nudge: int = _setting("NUDGE", 8)
+    # ticks: the command names a slot, another is in hand and has been for this long, and the slot is taken.
+    # The recordings have each item in one slot for ten hours; with the hotbar in another order the policy
+    # takes the slot it is asked for four times in ten
+    take: int = _setting("TAKE", 4)
+
+
+ALONE = {"gate": 0.0, "assist": 0.0, "nudge": 0, "take": 0}  # Decode(**ALONE): no help
 
 
 class Sequencer:
     """Turns "mine this kind" into the command for each tick."""
 
-    def __init__(self, kinds: tuple[str, ...]) -> None:
+    def __init__(self, kinds: tuple[str, ...], tool: int | None = None, mobs: tuple[str, ...] = (),
+                 weapon: int | None = None) -> None:  # fmt: skip
         self.kinds = kinds
+        self.tool = tool  # the hotbar slot to mine with; None: `Live` takes the first tool on the hotbar
+        self.mobs = mobs  # kinds of entity to kill, as `features.entity_kind` names them
+        self.weapon = weapon  # the slot to hit them with; None: `Live` takes the first weapon on the hotbar
+        self.mob: int | None = None  # the one being fought or headed for
+        self.gone = 0  # mobs that were being fought and are no longer there: killed, mostly
+        self.warp_slot = -1  # the slot of the teleport item
+        self.spot: tuple[float, ...] | None = None  # where to stand for the block: the end of the way planned to it
         self.block: tuple[int, int, int] | None = None
         self.kind = ""
         self.way: list[np.ndarray] = []
@@ -92,6 +146,7 @@ class Sequencer:
         self.mined = 0
         self.breaking = False  # BREAK has been given for this block; it stays BREAK while in reach
         self.astray = 0  # ticks of BREAK in a row with the crosshair somewhere else
+        self.unseen = 0  # ticks of BREAK in a row with no part of the block that a click would reach; `Live` counts
         self.destination: np.ndarray | None = None  # where to head when nothing to mine is in sight
         self.can_warp = False  # the teleport item is on the hotbar
         self.warp: tuple[float, float, float] | None = None  # where the teleport under way should land
@@ -101,13 +156,37 @@ class Sequencer:
         self.last: np.ndarray | None = None  # where the player was a tick ago
         self.far: tuple[float, float, float] | None = None
 
-    def goal(self, world: World, tick: dict) -> Goal | None:
-        """The command for this tick. `far` is then where the walk is heading: further down the way, or the goal."""
+    def goal(self, world: World, tick: dict, ents=()) -> Goal | None:
+        """The command for this tick. `far` is then where the walk is heading: further down the way, or the goal.
+        `ents` are the entities the recorder wrote this tick, for a sequencer with mobs to kill."""
         self.far = None
-        goal = self._goal(world, tick)
-        if self.far is None and goal.command != BREAK:  # mining heads nowhere; a walk with no way heads for its goal
+        goal = (self._fight(world, tick, ents) if self.mobs else None) or self._goal(world, tick)
+        if self.far is None and goal.command not in (BREAK, ATTACK):  # a walk with no way heads for its goal
             self.far = goal.point
         return goal
+
+    def _fight(self, world: World, tick: dict, ents) -> Goal | None:
+        """ATTACK for the wanted mob that is nearest, once it is close with nothing solid between; it stays the
+        one until it is gone. One further off is where to head while there is nothing to mine. Getting close
+        and hitting are the policy's, as they were the player's."""
+        pos = np.array(tick["p"], dtype=np.float64)
+        eye = pos + (0.0, geo.EYE_SNEAKING if tick.get("snk") else geo.EYE, 0.0)
+        wanted = {entity["e"]: entity for entity in ents if entity_kind(entity) in self.mobs}  # nearest first
+        if self.mob is not None and self.mob not in wanted:
+            self.mob, self.gone = None, self.gone + 1
+        if not wanted:
+            return None
+        mob = wanted[self.mob] if self.mob is not None else next(iter(wanted.values()))
+        body = middle(mob)
+        centre = np.floor(pos).astype(int)
+        cell = tuple(int(v) for v in np.floor(body))
+        if np.linalg.norm(body - eye) <= FIGHT and _in_sight(world.cube(*centre, NEAR), world.open(), eye, centre,
+                                                             cell, NEAR):  # fmt: skip
+            self.mob = mob["e"]
+            return Goal(ATTACK, tuple(body.tolist()), slot=-1 if self.weapon is None else self.weapon, entity=self.mob)
+        if self.block is None:
+            self.destination = np.array(mob["p"], dtype=np.float64)
+        return None
 
     def _goal(self, world: World, tick: dict) -> Goal:
         pos = np.array(tick["p"], dtype=np.float64)
@@ -120,10 +199,13 @@ class Sequencer:
         if self.block is not None and world.names[world.block(*self.block)] != self.kind:
             self.mined += 1
             self.block, self.planned, self.breaking, self.astray = None, REPLAN, False, 0  # the next one, at once
+            self.spot = None
         self._follow(world, tick)
-        if self.block is not None and (self.age > PATIENCE or self.astray > ASTRAY):
+        hidden = UNSEEN and self.unseen > UNSEEN
+        if self.block is not None and (self.age > PATIENCE or self.astray > ASTRAY or hidden):
             self.avoid[self.block] = 3 * PATIENCE
             self.block, self.planned, self.breaking, self.astray = None, REPLAN, False, 0
+            self.spot = None
         if self.planned >= (REPLAN if self.block is not None else RETRY):
             view = geo.direction(np.array(tick["r"][0]), np.array(tick["r"][1]))
             self._choose(world, world.cube(*centre, SIGHT), world.open(), pos, eye, centre, view)
@@ -132,15 +214,31 @@ class Sequencer:
         if self.block is None:
             return Goal(GO, tuple(pos.tolist()))  # and nowhere to go: stay put, as a player with no plan does
         middle = np.array(self.block) + 0.5
+        # BREAK from five blocks, as the labels have it. A click reaches four and a half; beginning only from
+        # 4.3 with a way still to walk mined no more (13.6 blocks against 13.8)
         if np.linalg.norm(middle - eye) <= REACH:
             near = world.cube(*centre, NEAR)
-            if self.breaking or _in_sight(near, world.open(), eye, centre, self.block, NEAR):
+            if self.breaking or self._shows(near, world.open(), eye, centre, self.block):
                 self.breaking = True
-                return Goal(BREAK, tuple(middle.tolist()), self.block, self.kind)
+                tool = -1 if self.tool is None else self.tool
+                if self.spot is None:  # mined from where the way to it ends; with no way, from right here
+                    self.spot = tuple(float(v) for v in (self.way[-1] if self.way else pos))
+                return Goal(BREAK, tuple(middle.tolist()), self.block, self.kind, tool, stand=self.spot)
         self.breaking = False
         if not self.way:
             return Goal(GO, tuple(middle.tolist()))  # no way known: head for it and let a new plan sort it out
         return self._along(world, pos, eye, centre)
+
+    @staticmethod
+    def _shows(cube, air, eye, centre, block) -> bool:
+        """Some of the block is in view from the eye as it is: its middle, or the middle of one of its faces.
+        The way to it was planned for an eye at standing height over the middle of a cell; the policy mines
+        sneaking, a third of a block lower, and stands where it stands. Asking for the middle alone left it
+        at the end of the way, the block in reach and half in view, and no BREAK for ten seconds."""
+        middle = np.array(block) + 0.5
+        if _in_sight(cube, air, eye, centre, block, NEAR):
+            return True
+        return any(_in_sight(cube, air, eye, centre, block, NEAR, middle + side) for side in FACES)
 
     def _along(self, world: World, pos, eye, centre) -> Goal:
         """The next thing to do on the way: walk to a point of it, or teleport further down it."""
@@ -156,7 +254,7 @@ class Sequencer:
         if self.warp is None and self.can_warp and not self.rest and len(self.way) - self.progress >= WARP_MIN:
             self.warp, self.warping = self._landing(world, eye, centre), 0
         if self.warp is not None:
-            return Goal(WARP, self.warp)
+            return Goal(WARP, self.warp, slot=self.warp_slot)
         return Goal(GO, tuple(point.tolist()))
 
     def _warped(self, pos: np.ndarray) -> None:
@@ -192,7 +290,7 @@ class Sequencer:
             if name in self.kinds:
                 self.block, self.kind, self.breaking = tuple(dig["b"]), name, True
                 self.age = self.astray = self.planned = 0
-                self.way = []
+                self.way, self.spot = [], None
 
     def _choose(self, world: World, cube, air, pos, eye, centre, view) -> None:
         """The block to go for: of those that can be mined from here the one nearest the crosshair, as a
@@ -216,7 +314,7 @@ class Sequencer:
             found = found or (None, self._toward(ground, start, centre))
         block, self.way = found
         if block != self.block:
-            self.warp = None  # that teleport was on the way to the other one
+            self.warp = self.spot = None  # that teleport was on the way to the other one, and so was the place to stand
         if block != self.block and block is not None:
             self.kind, self.age = world.names[world.block(*block)], 0
         self.block, self.progress, self.planned = block, 0, 0
@@ -240,20 +338,28 @@ class Sequencer:
         return bool(near) and _in_sight(cube, air, eye, centre, block, SIGHT)
 
     def _way(self, ground: Ground, cube, air, start, block, centre) -> list[np.ndarray] | None:
-        """Feet positions from `start` to the nearest place the block can be mined from; None if there is none."""
+        """Feet positions from `start` to the nearest place the block can be mined from; None if there is none.
+
+        The places near enough are looked at nearest first, by steps from `start`, and the first the block
+        shows from is the one: looking at every place round every block took a tick that plans up to 50 ms."""
+        if start is None:
+            return None
         local = np.array(block)[[1, 2, 0]] - centre[[1, 2, 0]] + SIGHT  # (y, z, x) in the cube
         low, high = np.maximum(local - 5, 1), np.minimum(local + 6, len(cube) - 1)
-        spots = np.zeros(cube.shape, dtype=bool)
-        for y, z, x in np.argwhere(ground.stand[low[0] : high[0], low[1] : high[1], low[2] : high[2]]) + low:
-            eye = np.array([x, y, z]) - SIGHT + centre + (0.5, geo.EYE, 0.5)
-            if np.linalg.norm(np.array(block) + 0.5 - eye) <= REACH - 1.0:
-                spots[y, z, x] = _in_sight(cube, air, eye, centre, block, SIGHT)
-        if start is None or not spots.any():
-            return None
-        cells = ground.path(start, spots)
-        if not cells:
-            return None
-        return [np.array([x, y, z]) - SIGHT + centre + (0.5, 0.0, 0.5) for y, z, x in cells]
+        steps = ground.steps(start)[low[0] : high[0], low[1] : high[1], low[2] : high[2]]
+        cells = np.argwhere(steps >= 0) + low  # every place there is a way to stands
+        feet = cells[:, [2, 0, 1]] - SIGHT + centre + (0.5, 0.0, 0.5)
+        near = np.linalg.norm(np.array(block) + 0.5 - feet - (0.0, geo.EYE, 0.0), axis=1) <= REACH - 1.0
+        cells, feet = cells[near], feet[near]
+        for index in np.argsort(steps[tuple((cells - low).T)], kind="stable").tolist():
+            # in view standing and sneaking: the policy mines sneaking, as the player does
+            if all(_in_sight(cube, air, feet[index] + (0.0, up, 0.0), centre, block, SIGHT)
+                   for up in (geo.EYE, geo.EYE_SNEAKING)):  # fmt: skip
+                spot = np.zeros(cube.shape, dtype=bool)
+                spot[tuple(cells[index])] = True
+                way = ground.path(start, spot)
+                return [np.array([x, y, z]) - SIGHT + centre + (0.5, 0.0, 0.5) for y, z, x in way] or None
+        return None
 
     @staticmethod
     def _feet(ground: Ground, pos, centre) -> tuple[int, int, int] | None:
@@ -284,11 +390,12 @@ class Live:
     """One connection's worth of play: the world so far, the policy's memory, the current goal."""
 
     def __init__(self, policy: Policy, vocab: dict, kinds: tuple[str, ...], entity_range: float,
-                 decode: Decode = Decode(), seed: int | None = None) -> None:  # fmt: skip  # noqa: B008
+                 decode: Decode = Decode(), seed: int | None = None, mobs: tuple[str, ...] = ()) -> None:  # fmt: skip  # noqa: B008
         self.policy, self.vocab, self.decode = policy, vocab, decode
         self.blind = bool(vocab.get("blind"))  # trained without its own motion: it must not see it here either
         self.extractor = Extractor(entity_range)
-        self.sequencer = Sequencer(kinds)
+        # a policy that was never told to hit a mob is not sent after one
+        self.sequencer = Sequencer(kinds, mobs=mobs if vocab.get("commands", BREAK) >= ATTACK else ())
         self.plans: list[dict[str, torch.Tensor]] = []  # expected turns per tick ahead, newest first
         self.down = torch.zeros(len(KEYS), dtype=torch.bool)
         self.memory: torch.Tensor | None = None
@@ -297,7 +404,16 @@ class Live:
         if seed is not None:
             self.rng.manual_seed(seed)
         self.ticks = 0
-        self._blocks = self._items = np.zeros(0, dtype=np.int64)
+        self._blocks = self._items = self._kinds = np.zeros(0, dtype=np.int64)
+        self.idle = 0  # ticks in a row sent somewhere and not moving
+        self.wrong = 0  # ticks in a row with another slot in hand than the command's
+        self.off = 0  # ticks in a row with the crosshair off a target that could be hit
+        self.held, self.holding = None, False  # the target the aim was last helped onto, and whether it was
+        self.stress = {name for name in os.environ.get(STRESS, "").split(",") if name}
+        # "slots": the policy sees the hotbar three slots round from where it is, is asked for slots that way
+        # round and has its answer turned back, as if every item had been moved
+        self.dealt = (np.arange(9) + 3) % 9 if "slots" in self.stress else None
+        self.keep = set(kinds)  # "scenery": these keep their names
 
     @torch.no_grad()
     def step(self, tick: dict) -> dict:
@@ -307,10 +423,20 @@ class Live:
         self.ticks += 1
         if "p" not in tick or extractor.state.screen:
             return IDLE
+        hotbar = extractor.state.hotbar
         if self.vocab.get("commands", BREAK) >= WARP:  # an older policy has never been told to teleport
-            self.sequencer.can_warp = extractor.items.get(WARP_ITEM, -1) in extractor.state.hotbar
-        goal = self.sequencer.goal(extractor.world, tick)
+            item = extractor.items.get(WARP_ITEM, -1)
+            self.sequencer.can_warp = item in hotbar
+            self.sequencer.warp_slot = hotbar.index(item) if item in hotbar else -1
+        for hand, called in (("tool", TOOLS), ("weapon", WEAPONS)):
+            if getattr(self.sequencer, hand, 0) is None:  # nobody said which slot: the first such item there is
+                names = {index: name for name, index in extractor.items.items()}
+                found = [slot for slot, item in enumerate(hotbar) if any(t in names.get(item, "") for t in called)]
+                setattr(self.sequencer, hand, found[0] if found else tick.get("slot", 0))
+        goal = self.sequencer.goal(extractor.world, tick, extractor.state.ents)
         row = extractor.observe(tick, goal, self.sequencer.far if self.vocab.get("free") else None)
+        hidden = goal.command == BREAK and row["aim"][4] < 0.5  # told to mine what cannot be hit from here
+        self.sequencer.unseen = getattr(self.sequencer, "unseen", 0) + 1 if hidden else 0
         self.seen = self._tensors(row)  # kept for whoever wants to learn from this tick
         logits, self.memory = self.policy(self.seen, self.memory)
         if self.ticks <= WARM_UP:
@@ -320,13 +446,107 @@ class Live:
             plan = {name: torch.softmax(logits[name][0, 0], -1) @ torch.from_numpy(bin_centres(limit)).float()
                     for name, limit in (("yaw", YAW_MAX), ("pitch", PITCH_MAX))}  # fmt: skip
             self.plans = [plan, *self.plans][: self.decode.ensemble]
+        keys = self._keys(first["keys"])
+        if self.decode.gate and goal.command == WARP and "use" in keys:
+            aside = abs(math.degrees(math.atan2(float(row["goal"][6]), float(row["goal"][7]))))
+            if aside > self.decode.gate:  # not aimed yet: the click waits, the turn goes on
+                keys.remove("use")
+                self.down[KEYS.index("use")] = False
+        yaw, pitch = self._turn("yaw", first["yaw"], YAW_MAX), self._turn("pitch", first["pitch"], PITCH_MAX)
+        helped, kept = self._assist(goal, row), None
+        if helped is not None:
+            yaw, pitch = helped
+        elif (kept := self._stay(goal, row, tick, yaw, pitch)) is not None:
+            yaw, pitch = kept
+            for key in STEPS:  # the view turns as the policy turns it; the feet stay where the block can be hit from
+                if key in keys:
+                    keys.remove(key)
+                    self.down[KEYS.index(key)] = False
+        if (helped or kept) and goal.command == BREAK and "attack" not in keys:
+            keys.append("attack")  # and the drill stays on it, as the teaching has it
+            self.down[KEYS.index("attack")] = True
+        yaw = self._nudge(goal, row, tick, keys, yaw)
+        held = tick.get("slot", 0)
+        slot = self._slot(first["slot"], held if self.dealt is None else int(self.dealt[held]))
+        slot = slot if self.dealt is None else int(np.argsort(self.dealt)[slot])
+        self.wrong = self.wrong + 1 if goal.slot >= 0 and held != goal.slot else 0
+        if self.decode.take and self.wrong:
+            if self.wrong > self.decode.take:
+                slot = goal.slot  # asked for long enough: taken
+            click = "use" if goal.command in (USE, WARP) else ("attack" if goal.command == ATTACK else None)
+            if click in keys:  # and no click with the wrong thing in hand: it would be another item's
+                keys.remove(click)
+                self.down[KEYS.index(click)] = False
         return {
-            "keys": self._keys(first["keys"]),
-            "slot": self._slot(first["slot"], tick.get("slot", 0)),
-            "yaw": self._turn("yaw", first["yaw"], YAW_MAX),
-            "pitch": self._turn("pitch", first["pitch"], PITCH_MAX),
+            "keys": keys,
+            "slot": slot,
+            "yaw": yaw,
+            "pitch": pitch,
             "goal": [goal.command, *(round(v, 2) for v in goal.point)] if goal else None,
         }
+
+    def _nudge(self, goal: Goal, row: dict, tick: dict, keys: list[str], yaw: float) -> float:
+        """Sets a walk that has not started going: forward down, the view turned towards the goal, a jump when
+        something is in the way. Changes `keys` in place and returns the turn. See `Decode.nudge`."""
+        away = float(np.expm1(row["goal"][5] * 4.0))  # blocks to the goal
+        speed = math.hypot(*(tick.get("v") or (0.0, 0.0, 0.0))[::2])
+        waiting = self.decode.nudge and goal.command == GO and away > NUDGE_FROM
+        self.idle = self.idle + 1 if waiting and (speed < NUDGE_SPEED or "hc" in tick) else 0
+        if self.idle <= self.decode.nudge:
+            return yaw
+        aside = math.degrees(math.atan2(float(row["goal"][6]), float(row["goal"][7])))  # the goal's bearing
+        for key, down in (("fwd", True), ("back", False), ("jump", "hc" in tick and tick.get("og", True))):
+            if down and key not in keys:
+                keys.append(key)
+            elif not down and key in keys and key != "jump":
+                keys.remove(key)
+            self.down[KEYS.index(key)] = key in keys
+        return round(max(-YAW_MAX, min(YAW_MAX, self.decode.share * aside)), 3) if abs(aside) > NUDGE_ASIDE else yaw
+
+    def _assist(self, goal: Goal, row: dict) -> tuple[float, float] | None:
+        """The turn that takes the crosshair most of the way to the command's block or mob, once the policy has
+        had its ticks to get there; None while it is the policy's to turn. See `Decode.assist`."""
+        aim, decode = row["aim"], self.decode
+        if not decode.assist:
+            return None
+        turn, tilt = float(aim[0]) * 45.0, float(aim[1]) * 45.0
+        target = goal.block if goal.block is not None else goal.entity  # what to put the crosshair on, if anything
+        if target != self.held:
+            self.held, self.holding = target, False
+        on = row["look"][3] > 0.5
+        off = target is not None and aim[4] > 0.5 and not on and 0.0 < math.hypot(turn, tilt) <= decode.assist
+        self.off = self.off + 1 if off else 0
+        if self.off <= (0 if self.holding else decode.patience):
+            return None
+        self.holding = True  # from here to the end of this target the crosshair is kept on it
+        turn = max(-YAW_MAX, min(YAW_MAX, decode.share * turn))  # no faster than the fastest the player turns
+        tilt = max(-PITCH_MAX, min(PITCH_MAX, decode.share * tilt))
+        return round(turn, 3), round(tilt, 3)
+
+    def _stay(self, goal: Goal, row: dict, tick: dict, yaw: float, pitch: float) -> tuple[float, float] | None:
+        """On a block the aim had to be put on, the policy's own turn as far as it leaves the crosshair on the
+        block: all of it, half of it, or none, whichever is the most that does, looked at from where the eye
+        is and from where it is being carried to. The player turns on half the ticks they are on a block, a
+        degree or so, on the way to the next one; so does the policy, and that turn is what took it off a
+        block that then never went. None when this is not such a tick.
+
+        The feet are held meanwhile (`step`). With the view kept still as well it mined 15.1 blocks and with
+        only this 15.2, turning on as many of those ticks as the player does; with the feet left to the policy
+        too, 12.7: a step carries the crosshair off further than a look ahead by the speed it has can tell."""
+        if not (self.decode.assist and self.holding and goal.block is not None and row["look"][3] > 0.5):
+            return None
+        world, block = self.extractor.world, tuple(goal.block)
+        eye = np.array(tick["p"], dtype=np.float64) + (0.0, geo.EYE_SNEAKING if tick.get("snk") else geo.EYE, 0.0)
+        carried = np.array(tick.get("v") or (0.0, 0.0, 0.0), dtype=np.float64)
+        if tick.get("og", True):
+            carried[1] = 0.0  # standing: the pull down is not a fall
+        eyes = (eye, eye + carried) if carried.any() else (eye,)
+        for share in (1.0, 0.5, 0.0):
+            tilt = min(max(tick["r"][1] + share * pitch, -90.0), 90.0)
+            heading = geo.direction(np.array(tick["r"][0] + share * yaw), np.array(tilt))
+            if all((found := world.sight(at, heading, AIM_REACH)) is not None and found[0] == block for at in eyes):
+                return round(share * yaw, 3), round(share * pitch, 3)
+        return 0.0, 0.0
 
     def _keys(self, logits: torch.Tensor) -> list[str]:
         if self.decode.keys == "threshold":
@@ -373,24 +593,49 @@ class Live:
         index = torch.multinomial(torch.softmax(logits / self.decode.temperature, -1), 1, generator=self.rng)
         return round(float(centres[index]), 3)
 
-    def _tensors(self, row: dict) -> dict[str, torch.Tensor]:
-        names, items = self.extractor.world.names, self.extractor.items
+    def _tables(self) -> None:
+        """Local ids -> the policy's vocabulary, made again whenever the game has shown something new."""
+        names, items, kinds = self.extractor.world.names, self.extractor.items, self.extractor.kinds
+        stress = self.stress
         if len(self._blocks) != len(names):
-            self._blocks = _lookup(names, self.vocab["blocks"])
+            known = self.vocab["blocks"]
+            if "blocks" in stress or "scenery" in stress:  # only air, the archetypes and what is kept have a name
+                kept = self.keep if "scenery" in stress else ()
+                known = [name if name in AIR or name.startswith("?") or name in kept else "" for name in known]
+            self._blocks = _lookup(names, known, blocks=True)
         if len(self._items) != len(items):
             self._items = _lookup(list(items), self.vocab["items"])
+            self._items = np.minimum(self._items, 1) if "items" in stress else self._items
+        if len(self._kinds) != len(kinds):
+            self._kinds = _lookup(list(kinds), self.vocab.get("ents", ["", "?"]))
+            self._kinds = np.minimum(self._kinds, 1) if "ents" in stress else self._kinds
+
+    def _tensors(self, row: dict) -> dict[str, torch.Tensor]:
+        self._tables()
+        row = dict(row)
+        mark_goal(row)  # on the game's own ids: exact whatever the vocabulary makes of them
         out = {}
-        for key in OBSERVATION:
-            value = np.asarray(row[key], dtype=SHAPES[key][1])
+        for key in INPUTS:
+            value = np.asarray(row[key], dtype=(SHAPES | DERIVED)[key][1])
             if key in BLOCK_KEYS:
                 value = self._blocks[value]
             elif key == "hotbar":
                 value = self._items[value]
+            elif key == "ent_kind":
+                value = self._kinds[value]
             elif key == "self" and self.blind:
                 value = value.copy()
                 value[MOTION] = 0.0
             elif value.dtype in (np.uint8, np.uint16):
                 value = value.astype(np.int64)
+            if self.dealt is not None:  # the hotbar as if every item were three slots on
+                if key == "hotbar":
+                    value = value[np.argsort(self.dealt)]
+                elif key == "self":
+                    value = value.copy()
+                    value[HELD] = value[HELD][np.argsort(self.dealt)]
+                elif key == "goal_slot" and value > 0:
+                    value = self.dealt[value - 1] + 1
             out[key] = torch.as_tensor(np.array(value))[None, None]
         return out
 
@@ -402,12 +647,12 @@ def load_policy(checkpoint: Path) -> tuple[Policy, dict]:
     policy.eval()
     with torch.no_grad():  # the first pass is slow; the game should not be the one waiting for it
         policy({key: torch.zeros((1, 1, *shape), dtype=_KINDS[np.dtype(kind).kind])
-                for key, (shape, kind) in SHAPES.items()})  # fmt: skip
+                for key, (shape, kind) in (SHAPES | DERIVED).items()})  # fmt: skip
     return policy, saved["vocab"]
 
 
 def serve(checkpoint: Path, kinds: list[str], port: int = PORT, decode: Decode = Decode(),
-          ready=None) -> None:  # fmt: skip  # noqa: B008
+          ready=None, mobs: tuple[str, ...] = ()) -> None:  # fmt: skip  # noqa: B008
     """Answers one game at a time on 127.0.0.1; each connection starts from an empty world."""
     torch.set_num_threads(2)
     policy, vocab = load_policy(checkpoint)
@@ -419,14 +664,20 @@ def serve(checkpoint: Path, kinds: list[str], port: int = PORT, decode: Decode =
             connection, _ = server.accept()
             connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             with connection, connection.makefile("rwb") as stream:
-                _play(stream, policy, vocab, kinds, decode)
+                _play(stream, policy, vocab, kinds, decode, mobs)
 
 
-def _play(stream, policy: Policy, vocab: dict, kinds: list[str], decode: Decode) -> None:
+def _play(stream, policy: Policy, vocab: dict, kinds: list[str], decode: Decode, mobs: tuple[str, ...] = ()) -> None:
     hello = json.loads(stream.readline() or "{}")
-    wanted = block_names(hello.get("kinds") or kinds)  # the game's menu says what to mine; --kind is the fallback
-    live = Live(policy, vocab, wanted, float(hello.get("entityRadius", 24.0)), decode)
-    print(f"game connected: {hello}; going for {', '.join(wanted)[:200]}", flush=True)
+    # the game's menu says what to mine; --kind and --mob are the fallback. With mobs to kill and no kind
+    # named, nothing is mined
+    mobs = tuple(hello.get("mobs") or mobs)
+    wanted = block_names(hello.get("kinds") or ([] if mobs and not kinds else kinds))
+    live = Live(policy, vocab, wanted, float(hello.get("entityRadius", 24.0)), decode, mobs=mobs)
+    for hand in ("tool", "weapon"):  # the slots, if the game says them
+        if hello.get(hand) is not None:
+            setattr(live.sequencer, hand, int(hello[hand]))
+    print(f"game connected: {hello}; going for {', '.join((*wanted, *mobs))[:200]}", flush=True)
     spent, slowest = 0.0, 0.0
     try:
         for line in stream:

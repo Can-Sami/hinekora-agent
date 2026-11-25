@@ -15,11 +15,28 @@ import numpy as np
 
 from . import geometry as geo
 from .actions import KEYS
-from .labels import BREAK, GO, WARP, Goal, find_breaks, find_far, find_goals, find_warps, slim
+from .labels import (
+    ATTACK,
+    BREAK,
+    GO,
+    USE,
+    WARP,
+    Goal,
+    find_breaks,
+    find_far,
+    find_fights,
+    find_goals,
+    find_uses,
+    find_warps,
+    slim,
+)
 from .session import load_meta, read_ticks
 from .world import World, body
 
-VERSION = 9  # 8: how far off the aim is from the part of the block that can be hit; 9: breaks the server was late with
+# 8: how far off the aim is from the part of the block that can be hit; 9: breaks the server was late with;
+# 10: ATTACK and USE, the slot a command is done with, where to stand for it, what kind each entity is and
+# which one is the goal; 11: the aim is at a part of the block with more of it showing around, checked finely
+VERSION = 11
 RADIUS = 16  # the cube everything below is read from
 GRID_Y = (-4, 7)  # rows from the feet block: 4 below to 6 above
 GRID_HALF = 7
@@ -29,10 +46,32 @@ RAY_STEPS = np.arange(0.25, RADIUS + 0.01, 0.25)
 BOI_RADIUS = 8
 AIM_REACH = 4.5  # blocks from the eye that the crosshair reaches
 AIM_STEPS = np.linspace(0.0, 1.0, 37)  # of the way to a point: an eighth of a block apart at full reach
+AIM_CHECKS = 12  # points looked at finely before giving up on finding one the crosshair reaches
+AIM_SIDE = 7  # points along each side of a whole block that `world.body` spreads through it
+AIM_SUPPORT = 12  # of a point and the 26 around it: this many in view and it is no sliver
 BOI_MAX = 24
 ENT_MAX = 16
+HIT_REACH = 3.0  # blocks from the eye that a left-click reaches a mob
+# how tall a mob stands, to aim at its middle; the recorder does not write the box, so this is a guess per type
+TALL = {"wolf": 0.85, "spider": 0.9, "cave_spider": 0.5, "silverfish": 0.3, "endermite": 0.3, "enderman": 2.9,
+        "bat": 0.9, "slime": 1.0, "magma_cube": 1.0, "chicken": 0.7, "pig": 0.9, "sheep": 1.3, "cow": 1.4,
+        "iron_golem": 2.7, "wither": 3.5, "ghast": 4.0, "blaze": 1.8, "creeper": 1.7, "armor_stand": 1.975}  # fmt: skip
 
-SELF_DIM, LOOK_DIM, GOAL_DIM, BOI_DIM, ENT_DIM, AIM_DIM = 22, 5, 9, 5, 8, 5
+SELF_DIM, LOOK_DIM, GOAL_DIM, BOI_DIM, ENT_DIM, AIM_DIM = 22, 5, 9, 5, 9, 5
+ENT_DIM_BEFORE = 8  # without "this one is the goal", as policies from before version 10 take them
+
+
+def middle(entity: dict) -> np.ndarray:
+    """Where to aim at an entity: half way up it. Its box (`bb`: width, height) if the recording has it."""
+    tall = entity["bb"][1] if "bb" in entity else TALL.get(entity["t"], 1.8)
+    return np.array(entity["p"], dtype=np.float64) + (0.0, tall / 2.0, 0.0)
+
+
+def entity_kind(entity: dict) -> str:
+    """What an entity is, to the policy: its type, with real players apart from the NPCs that share theirs."""
+    if entity["t"] == "player":
+        return "player" if entity.get("pl") else "npc"
+    return entity["t"]
 
 
 def _grid_index() -> list[tuple[np.ndarray, np.ndarray]]:
@@ -72,6 +111,7 @@ class Extractor:
     def __init__(self, entity_range: float) -> None:
         self.world = World()
         self.items: dict[str, int] = {"": 0}
+        self.kinds: dict[str, int] = {"": 0}  # entity kinds, see `entity_kind`
         self.entity_range = entity_range
         self.state = _State(previous_ents={}, stages={})
         self.rows: dict[str, list] = {}
@@ -162,24 +202,45 @@ class Extractor:
         own = np.concatenate([velocity, [pitch / 90.0, np.sin(turn), np.cos(turn)], flags, [state.hp], slot])
 
         ray_dist, ray_kind = _rays(cube, air, eye, centre, yaw, pitch)
+        if goal is not None and goal.entity is not None:  # a mob moves: where it is now is where the goal is
+            body_at = self._body(goal.entity)
+            # gone, or out of what the recorder writes: nothing to aim at, so stay as a player with no plan does
+            mob = (goal.command, goal.slot, goal.entity, goal.stand)
+            goal = Goal(GO, tuple(pos.tolist())) if body_at is None else Goal(
+                mob[0], tuple(body_at.tolist()), slot=mob[1], entity=mob[2], stand=mob[3])  # fmt: skip
         goal_row, goal_kind = self._goal(goal, pos, eye, yaw, pitch)
+        stand = Goal(GO, goal.stand) if goal is not None and goal.stand is not None else None
         boi, boi_mask = _blocks_of_interest(cube, air, goal_kind, eye, centre, yaw)
-        ents, ent_mask = self._entities(eye, yaw)
+        ents, ent_mask, ent_kind = self._entities(eye, yaw, goal.entity if goal else None)
         look, look_kind = self._look(tick, goal)
+        looked = tick.get("look") or {}
+        if goal is not None and goal.entity is not None:
+            aim = self._aim_entity(goal, cube, eye, centre, yaw, pitch, looked.get("e"))
+        else:
+            aim = self._aim(goal, cube, eye, centre, yaw, pitch, looked.get("b"))
         return {
             "self": own.astype(np.float32), "hotbar": state.hotbar, "grid": grid,
             "ray_dist": ray_dist, "ray_kind": ray_kind, "goal": goal_row, "goal_kind": goal_kind,
             "goal_type": goal.command if goal else 0, "boi": boi, "boi_mask": boi_mask,
+            "goal_slot": goal.slot + 1 if goal else 0, "goal_target": goal.target if goal else 0,
+            "stand": self._goal(stand, pos, eye, yaw, pitch)[0],
             "far": self._goal(Goal(GO, tuple(far)) if far is not None else None, pos, eye, yaw, pitch)[0],
-            "ents": ents, "ent_mask": ent_mask, "look": look, "look_kind": look_kind,
-            "aim": self._aim(goal, cube, eye, centre, yaw, pitch, (tick.get("look") or {}).get("b")),
+            "ents": ents, "ent_mask": ent_mask, "ent_kind": ent_kind, "look": look, "look_kind": look_kind,
+            "aim": aim,
         }  # fmt: skip
 
+    def _body(self, entity: int) -> np.ndarray | None:
+        """The middle of an entity that is among those the recorder wrote this tick."""
+        return next((middle(found) for found in self.state.ents if found["e"] == entity), None)
+
     def _goal(self, goal: Goal | None, pos, eye, yaw: float, pitch: float) -> tuple[np.ndarray, int]:
-        """Where the goal is from the player: from the eye to a block or to where a teleport lands, from the
-        feet to a place to walk to."""
+        """Where the goal is from the player: from the eye to a block, a mob or where a teleport lands, from
+        the feet to a place to walk to. A right-click at nothing has no place: only that there is a goal."""
         row = np.zeros(GOAL_DIM, dtype=np.float32)
         if goal is None:
+            return row, 0
+        if goal.command == USE and goal.block is None and goal.entity is None:
+            row[0] = 1.0
             return row, 0
         ego = geo.to_ego(np.array(goal.point) - (pos if goal.command == GO else eye), yaw)
         distance = float(np.linalg.norm(ego))
@@ -211,9 +272,53 @@ class Extractor:
         at = np.clip(cells - centre + RADIUS, 0, 2 * RADIUS)
         clear = (self.world.open()[cube[at[..., 1], at[..., 2], at[..., 0]]] | own).all(1)
         seen = clear & (np.linalg.norm(delta, axis=1) <= AIM_REACH)
-        nearest = np.argmin(np.where(seen, off, np.inf) if seen.any() else off)
+        # a part that shows with the parts around it showing too, if there is one: a sliver between two other
+        # blocks is the nearest thing to the crosshair as often as not, and no hand holds on it while walking
+        wide = seen & (_support(seen) >= AIM_SUPPORT) if len(seen) == AIM_SIDE**3 else seen
+        wide = wide if wide.any() else seen
+        nearest = np.argmin(np.where(wide, off, np.inf) if wide.any() else off)
+        # an eighth of a block a step lets a line through that clips the corner of the block beside: the point
+        # to aim at is looked at again, finely, and the next nearest taken if the crosshair would not reach it
+        for _ in range(AIM_CHECKS if wide.any() else 0):
+            if self._reached(eye, delta[nearest], goal.block, cube, centre):
+                break
+            seen[nearest] = wide[nearest] = False
+            wide = wide if wide.any() else seen
+            if not wide.any():
+                nearest = np.argmin(off)
+                break
+            nearest = np.argmin(np.where(wide, off, np.inf))
         both = np.array([turn[nearest], tilt[nearest]])
         row[:] = [*np.clip(np.concatenate([both / 45.0, both / 5.0]), -2.0, 2.0), seen.any()]
+        return row
+
+    def _reached(self, eye, delta, block, cube, centre) -> bool:
+        """Whether a line from the eye along `delta` gets to `block` with nothing in front: a step every fiftieth
+        of a block, as fine as the game's own crosshair needs."""
+        length = float(np.linalg.norm(delta))
+        steps = np.arange(0.0, length, 0.02) / max(length, 1e-6)
+        cells = np.floor(eye + delta * steps[:, None]).astype(int)
+        cells = cells[(cells != np.array(block)).any(1)]
+        at = np.clip(cells - centre + RADIUS, 0, 2 * RADIUS)
+        return bool(self.world.open()[cube[at[:, 1], at[:, 2], at[:, 0]]].all())
+
+    def _aim_entity(self, goal: Goal, cube, eye, centre, yaw: float, pitch: float, looked=None) -> np.ndarray:
+        """The same for a mob: the turn and tilt to its middle, and whether a click from here would reach it
+        (near enough, nothing solid between). With the crosshair on it there is no turn to make."""
+        row = np.zeros(AIM_DIM, dtype=np.float32)
+        delta = np.array(goal.point) - eye
+        distance = float(np.linalg.norm(delta))
+        steps = np.arange(0.2, distance, 0.2)
+        cell = np.floor(eye + delta / max(distance, 1e-6) * steps[:, None]).astype(int) - centre + RADIUS
+        cell = cell[((cell >= 0) & (cell <= 2 * RADIUS)).all(1)]
+        clear = bool(self.world.open()[cube[cell[:, 1], cell[:, 2], cell[:, 0]]].all())
+        row[4] = float(clear and distance <= HIT_REACH)
+        if looked is not None and looked == goal.entity:
+            return row
+        turn = (-np.degrees(np.arctan2(delta[0], delta[2])) - yaw + 180.0) % 360.0 - 180.0
+        tilt = -np.degrees(np.arctan2(delta[1], np.hypot(delta[0], delta[2]))) - pitch
+        both = np.array([turn, tilt])
+        row[:4] = np.clip(np.concatenate([both / 45.0, both / 5.0]), -2.0, 2.0)
         return row
 
     def _look(self, tick: dict, goal: Goal | None) -> tuple[np.ndarray, int]:
@@ -223,32 +328,53 @@ class Extractor:
             return row, 0
         if "b" not in look:
             row[1] = 1.0
+            row[3] = bool(goal and goal.entity is not None and goal.entity == look.get("e"))
             return row, 0
         pos = tuple(look["b"])
         stage = self.state.stages.get(pos, -1)
         row[:] = [1.0, 0.0, min(look.get("d", 0.0), 8.0) / 5.0, bool(goal and goal.block == pos), (stage + 1) / 10.0]
         return row, self.world.id_of(look["id"])
 
-    def _entities(self, eye: np.ndarray, yaw: float) -> tuple[np.ndarray, np.ndarray]:
+    def _entities(self, eye: np.ndarray, yaw: float, goal: int | None = None) -> tuple[np.ndarray, ...]:
+        """The nearest entities, what kind each is, and which one the command is about. That one is always
+        among them, first, however many are nearer."""
         out = np.zeros((ENT_MAX, ENT_DIM), dtype=np.float32)
         mask = np.zeros(ENT_MAX, dtype=bool)
+        kinds = np.zeros(ENT_MAX, dtype=np.uint16)
         seen = 0
-        for entity in self.state.ents:  # nearest first
+        nearest = self.state.ents  # nearest first
+        if goal is not None:
+            nearest = sorted(nearest, key=lambda entity: entity["e"] != goal)  # stable: the rest keep their order
+        for entity in nearest:
             if seen == ENT_MAX:
                 break
-            if entity["t"] == "armor_stand":
+            is_goal = entity["e"] == goal
+            if entity["t"] == "armor_stand" and not is_goal:
                 continue  # name tags and holograms: the mob or player itself is its own entry
             where = np.array(entity["p"])
             before = self.state.previous_ents.get(entity["e"], entity["p"])
             ego = geo.to_ego(where - eye, yaw)
             distance = float(np.linalg.norm(ego))
-            if distance > self.entity_range:
+            if distance > self.entity_range and not is_goal:
                 continue
             speed = geo.to_ego(where - np.array(before), yaw) * 4.0
-            out[seen] = [*ego / 16.0, *np.clip(speed, -4, 4), bool(entity.get("pl")), distance / 16.0]
+            out[seen] = [*ego / 16.0, *np.clip(speed, -4, 4), bool(entity.get("pl")), distance / 16.0, is_goal]
+            kinds[seen] = self.kinds.setdefault(entity_kind(entity), len(self.kinds))
             mask[seen] = True
             seen += 1
-        return out, mask
+        return out, mask, kinds
+
+
+def _support(seen: np.ndarray) -> np.ndarray:
+    """Per point of a whole block's `body`, how many of it and the 26 around it can be seen."""
+    side = AIM_SIDE
+    padded = np.pad(seen.reshape(side, side, side).astype(np.int8), 1)
+    total = np.zeros((side, side, side), dtype=np.int8)
+    for dx in range(3):
+        for dy in range(3):
+            for dz in range(3):
+                total += padded[dx : dx + side, dy : dy + side, dz : dz + side]
+    return total.ravel()
 
 
 def _rays(cube, air, eye, centre, yaw, pitch) -> tuple[np.ndarray, np.ndarray]:
@@ -268,12 +394,13 @@ def _rays(cube, air, eye, centre, yaw, pitch) -> tuple[np.ndarray, np.ndarray]:
     return distance.astype(np.float32), kind.astype(np.uint16)
 
 
-def _in_sight(cube, air, eye, centre, target: tuple[int, int, int], radius: int = RADIUS) -> bool:
-    """Nothing solid between the eye and the block (its own cells aside). `cube` reaches `radius` each way."""
+def _in_sight(cube, air, eye, centre, target: tuple[int, int, int], radius: int = RADIUS, at=None) -> bool:
+    """Nothing solid between the eye and the block (its own cells aside): its middle, or the point `at` of
+    it. `cube` reaches `radius` each way."""
     offset = np.array(target) - centre
     if np.abs(offset).max() > radius:
         return False
-    line = np.array(target) + 0.5 - eye
+    line = (np.array(target) + 0.5 if at is None else at) - eye
     length = float(np.linalg.norm(line))
     steps = np.arange(0.2, length, 0.2)
     cell = np.floor(eye + line / max(length, 1e-6) * steps[:, None]).astype(int)
@@ -314,13 +441,18 @@ SHAPES = {
     "ray_dist": ((len(RAY_YAW) * len(RAY_PITCH),), np.float32),
     "ray_kind": ((len(RAY_YAW) * len(RAY_PITCH),), np.uint16),
     "goal": ((GOAL_DIM,), np.float32), "goal_kind": ((), np.uint16), "goal_type": ((), np.uint8),
+    "goal_slot": ((), np.uint8), "goal_target": ((), np.uint8), "stand": ((GOAL_DIM,), np.float32),
     "far": ((GOAL_DIM,), np.float32),
     "boi": ((BOI_MAX, BOI_DIM), np.float32), "boi_mask": ((BOI_MAX,), bool),
-    "ents": ((ENT_MAX, ENT_DIM), np.float32), "ent_mask": ((ENT_MAX,), bool),
+    "ents": ((ENT_MAX, ENT_DIM), np.float32), "ent_mask": ((ENT_MAX,), bool), "ent_kind": ((ENT_MAX,), np.uint16),
     "look": ((LOOK_DIM,), np.float32), "look_kind": ((), np.uint16),
     "aim": ((AIM_DIM,), np.float32),
 }  # fmt: skip
 OBSERVATION = tuple(SHAPES)
+# worked out from the above as a batch is made (dataset.mark_goal), not stored: which cells and sight lines hold
+# a block of the goal's kind
+DERIVED = {"grid_goal": (SHAPES["grid"][0], bool), "ray_goal": (SHAPES["ray_kind"][0], bool)}
+INPUTS = (*OBSERVATION, *DERIVED)
 # the same ticks labelled without WARP: a run trained with `free` swaps these in for goal and goal_type
 FREE = {"free_goal": ((GOAL_DIM,), np.float32), "free_type": ((), np.uint8)}
 
@@ -331,7 +463,9 @@ def extract(session: Path, out: Path) -> dict:
     kept = slim(read_ticks(session))
     breaks = find_breaks(kept)
     warps = find_warps(kept)
-    goals = find_goals(kept, breaks, warps)
+    fights = find_fights(kept)
+    uses = find_uses(kept, warps)
+    goals = find_goals(kept, breaks, warps, fights, uses)
     free = find_goals(kept, breaks)
     far = find_far(kept, free)
     del kept
@@ -344,13 +478,16 @@ def extract(session: Path, out: Path) -> dict:
     np.savez_compressed(out / "features.npz", **arrays)
     names = {
         "version": VERSION, "session": session.name,
-        "blocks": extractor.world.names, "items": list(extractor.items),
+        "blocks": extractor.world.names, "items": list(extractor.items), "ents": list(extractor.kinds),
         "block_counts": {str(k): v for k, v in sorted(extractor.block_counts.items())},
     }  # fmt: skip
     (out / "names.json").write_text(json.dumps(names))
+    command = arrays["goal_type"][arrays["valid"]]
     return {"session": session.name, "rows": int(len(arrays["valid"])), "usable": int(arrays["valid"].sum()),
-            "breaks": len(breaks), "breaking": int((arrays["goal_type"][arrays["valid"]] == BREAK).sum()),
-            "warps": len(warps), "warping": int((arrays["goal_type"][arrays["valid"]] == WARP).sum())}  # fmt: skip
+            "breaks": len(breaks), "breaking": int((command == BREAK).sum()),
+            "warps": len(warps), "warping": int((command == WARP).sum()),
+            "fights": len(fights), "fighting": int((command == ATTACK).sum()),
+            "uses": len(uses), "using": int((command == USE).sum())}  # fmt: skip
 
 
 def _align(rows: dict[str, list]) -> dict[str, np.ndarray]:

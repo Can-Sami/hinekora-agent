@@ -116,10 +116,10 @@ def test_sequencer_teleports_down_a_long_open_way_and_plans_again_where_it_lands
     assert walk.command == labels.GO and len(sequencer.way) > 14  # nothing to teleport with
     sequencer.can_warp = True
     warp = sequencer.goal(world, _tick(1, p=[8.5, 65.0, 2.5]))
-    assert warp.command == labels.WARP and warp.point == (8.5, 65.0, 11.5)  # ten blocks from the eye, no further
+    assert warp.command == labels.WARP and warp.point == (8.5, 65.0, 13.5)  # twelve blocks from the eye, no further
     assert sequencer.goal(world, _tick(2, p=[8.5, 65.0, 3.0])).point == warp.point  # it stays the goal
-    landed = sequencer.goal(world, _tick(3, p=[8.5, 65.0, 11.5]))
-    assert sequencer.warps == 1 and landed.command == labels.GO  # nine blocks left: walked
+    landed = sequencer.goal(world, _tick(3, p=[8.5, 65.0, 13.5]))
+    assert sequencer.warps == 1 and landed.command == labels.GO  # seven blocks left: walked
 
     stuck = Sequencer(block_names(["tungsten"]))
     stuck.can_warp = True

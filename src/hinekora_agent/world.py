@@ -79,6 +79,32 @@ def height(name: str) -> float:
     return 0.5 if name.endswith(("[type=bottom]", "[half=bottom]")) else 1.0  # stairs: their lower step
 
 
+LIQUID = ("minecraft:water", "minecraft:lava", "minecraft:bubble_column")
+# what a block is to a walker and a crosshair when its name says nothing to the policy: one it has never
+# seen, or one whose name was hidden in training so that it learns to play by these alone
+ARCHETYPES = ("?solid", "?half", "?thin", "?pane", "?snow", "?liquid", "?fence")
+
+
+def archetype(name: str) -> str:
+    """The entry of `ARCHETYPES` a block falls under; air is air."""
+    base = bare(name)
+    if base in AIR:
+        return AIR[0]
+    if base in ARCHETYPES:
+        return base
+    if base in LIQUID:
+        return "?liquid"
+    if base.endswith(("_pane", "iron_bars")):
+        return "?pane"
+    if base.endswith(("_fence", "_wall", "_fence_gate")):
+        return "?fence"
+    if base == "minecraft:snow":
+        return "?snow"
+    if height(shaped(name)) <= 0.0:
+        return "?thin"
+    return "?half" if base.endswith(("_slab", "_stairs")) else "?solid"
+
+
 class World:
     """Blocks as small integers; `names[id]` is the `shaped` block id. Id 0 is air."""
 
@@ -159,6 +185,28 @@ class World:
             panes[(x, y, z)] = reach
         else:
             panes.pop((x, y, z), None)
+
+    def sight(self, eye: np.ndarray, heading: np.ndarray, reach: float, step: float = 0.025):
+        """What a crosshair at `eye` looking along `heading` is on: (cell, block id, distance) of the first
+        block within `reach` that stands in the way, None if there is none. Every block is a whole cube but a
+        pane, which is as thin as in the game: beside it the line goes on to what is behind."""
+        solid = ~self.open()
+        clear = None  # the last cell found empty: most steps stay in the cell of the one before
+        for distance in np.arange(step, reach, step):
+            point = eye + heading * distance
+            cell = (int(np.floor(point[0])), int(np.floor(point[1])), int(np.floor(point[2])))
+            if cell == clear:
+                continue
+            block = self.block(*cell)
+            arms_ = self.pane(*cell)
+            if arms_ is not None:
+                if in_pane(arms_, point[0] - cell[0], point[2] - cell[2]):
+                    return cell, block, float(distance)
+                continue  # past the pane's edge, though still in its cell: the next step may be in it
+            if block < len(solid) and solid[block]:
+                return cell, block, float(distance)
+            clear = cell
+        return None
 
     def pane(self, x: int, y: int, z: int) -> str | None:
         """The `arms` of the pane in this cell, None if it holds anything else."""

@@ -61,12 +61,13 @@ def test_the_teleport_item_carries_the_player_ahead_until_something_is_in_the_wa
     sim = _sim(pos=np.array([8.5, 65.0, 2.5]), slot=2)
     sim.warp_slot = 2
     lines = [sim.tick({"keys": ["use"], "slot": 2}) for _ in range(4)]  # held down: one click
-    assert lines[2]["p"][2] == 2.5 and lines[3]["p"][::2] == [8.5, 12.5]  # the server answers three ticks on
+    assert lines[2]["p"][2] == 2.5 and lines[3]["p"][::2] == [8.5, 14.5]  # twelve blocks on, three ticks after
     assert lines[3]["ev"][-1]["k"] == "tp" and sim.warped == 1
-    sim.world.set_block(8, 66, 15, "minecraft:stone")
-    sim.tick({"keys": []})
-    lines = [sim.tick({"keys": ["use"]}) for _ in range(4)]
-    assert lines[3]["p"][::2] == [8.5, 14.5]  # stopped short of the block at eye height
+    short = _sim(pos=np.array([8.5, 65.0, 2.5]), slot=2)
+    short.warp_slot = 2
+    short.world.set_block(8, 66, 9, "minecraft:stone")
+    lines = [short.tick({"keys": ["use"], "slot": 2}) for _ in range(4)]
+    assert lines[3]["p"][::2] == [8.5, 8.5]  # stopped short of the block at eye height
     other = _sim()
     assert [other.tick({"keys": ["use"]}) for _ in range(5)][-1]["p"][2] == 2.5  # another item: nothing
     held = _sim(pos=np.array([0.5, 65.0, 0.5]), pitch=25.0, slot=2)

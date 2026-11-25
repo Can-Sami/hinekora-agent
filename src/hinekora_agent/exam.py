@@ -14,6 +14,7 @@ alone, beside the player's own time:
 """
 
 import multiprocessing
+import os
 from pathlib import Path
 
 import numpy as np
@@ -27,12 +28,15 @@ from .labels import (
     CARROT,
     GO,
     REACH,
+    USE,
+    USE_LEAD,
     WARP,
     WARP_ITEM,
     WARP_LEAD,
     Goal,
     find_breaks,
     find_goals,
+    find_uses,
     find_warps,
     slim,
 )
@@ -43,7 +47,9 @@ from .rl import _crop, _plain
 from .session import find_sessions, load_meta, read_ticks
 from .sim import LEAD, Player, Sim, _dug, family
 
-SKILLS = ("hit", "go", "warp", "follow")
+# HKA_SKILLS, a comma-separated list, sits only those: one skill is minutes, all of them a quarter of an hour
+SKILLS = tuple(os.environ.get("HKA_SKILLS", "hit,go,warp,use,follow,reach").split(","))
+PLANS = ("follow", "reach")  # the player's blocks in their order; "reach" starts on one as soon as it is in reach
 FOLLOW = 400  # ticks of the player's plan
 PATIENCE = 80  # ticks on one of its blocks before the next
 NEAR = 1.5  # blocks from where the player stood for a block: near enough to mine it from
@@ -64,21 +70,25 @@ class Fixed:
         self.way = [np.array(point) for point in case.get("way", ())]
         self.plan, self.at, self.spent = case.get("plan", ()), 0, 0
 
-    def goal(self, world, tick: dict) -> Goal:
+    def goal(self, world, tick: dict, ents=()) -> Goal:
         case = self.case
-        if case["skill"] == "follow":
+        if case["skill"] in PLANS:
             return self._follow(world, tick)
         if case["skill"] == "hit":
-            return Goal(BREAK, tuple(v + 0.5 for v in self.block), self.block, case["kind"])
+            stood = tuple(case["stood"]) if case.get("stood") else None
+            return Goal(BREAK, tuple(v + 0.5 for v in self.block), self.block, case["kind"], case.get("slot", -1),
+                        stand=stood)  # fmt: skip
         if case["skill"] == "warp":
-            return Goal(WARP, tuple(case["point"]))
+            return Goal(WARP, tuple(case["point"]), slot=case.get("slot", -1))
+        if case["skill"] == "use":
+            return Goal(USE, tuple(tick["p"]), slot=case["slot"])
         self.progress, point = carrot(self.way, np.array(tick["p"]), self.progress, CARROT)
         return Goal(GO, tuple(point.tolist()))
 
     def _follow(self, world, tick: dict) -> Goal:
         self.spent += 1
         while self.at < len(self.plan):
-            block, kind, stood = self.plan[self.at]
+            block, kind, stood, *slot = self.plan[self.at]
             if world.names[world.block(*block)] == kind and self.spent <= PATIENCE:
                 break
             self.at, self.spent = self.at + 1, 0
@@ -87,9 +97,12 @@ class Fixed:
             return Goal(GO, tuple(tick["p"]))  # the plan is done: stay
         self.block = tuple(block)
         eye = np.array(tick["p"]) + (0.0, geo.EYE_SNEAKING if tick.get("snk") else geo.EYE, 0.0)
-        if np.linalg.norm(np.array(block) + 0.5 - eye) > REACH or np.linalg.norm(np.subtract(stood, tick["p"])) > NEAR:
+        # "reach" is BREAK from the moment the block is in reach, as the labels are: getting to where it can be
+        # hit from is then the policy's, told where that is or not
+        near = self.case["skill"] == "reach" or np.linalg.norm(np.subtract(stood, tick["p"])) <= NEAR
+        if np.linalg.norm(np.array(block) + 0.5 - eye) > REACH or not near:
             return Goal(GO, tuple(stood))  # from where the player stood it could be hit; from here, who knows
-        return Goal(BREAK, tuple(v + 0.5 for v in block), self.block, kind)
+        return Goal(BREAK, tuple(v + 0.5 for v in block), self.block, kind, slot[0] if slot else -1, stand=tuple(stood))
 
 
 def _unseen(tick: int) -> bool:
@@ -105,7 +118,8 @@ def _hit_cases(kept: list[dict], breaks: list, goals: list) -> list[dict]:
         on = [i for i in range(start, found.tick) if (kept[i].get("look") or {}).get("b") == list(found.pos)]
         if _unseen(start) and found.tick - start >= 3 and on and "auto" not in kept[start]:
             cases.append({"skill": "hit", "start": start, "block": found.pos, "kind": found.kind,
-                          "human": found.tick - start, "human_first": on[0] - start,
+                          "human": found.tick - start, "human_first": on[0] - start, "slot": found.slot,
+                          "stood": found.stood,
                           "break_ticks": _dug(kept, found)})  # fmt: skip
     return cases
 
@@ -117,10 +131,11 @@ def _follow_cases(kept: list[dict], breaks: list) -> list[dict]:
         if not (_unseen(start) and start - last >= FOLLOW and "p" in kept[start] and "auto" not in kept[start]):
             continue
         ahead = [b for b in breaks[index:] if b.tick <= start + FOLLOW]
-        plan = [(b.pos, b.kind, kept[max(b.tick - _dug(kept, b), 0)].get("p", kept[start]["p"])) for b in ahead]
-        cases.append({"skill": "follow", "start": start, "plan": plan, "human": FOLLOW, "blocks": len(plan),
-                      "kinds": sorted({name for b in ahead for name in family(b.kind)}),
-                      "break_ticks": int(np.median([_dug(kept, b) for b in ahead]))})  # fmt: skip
+        plan = [(b.pos, b.kind, kept[max(b.tick - _dug(kept, b), 0)].get("p", kept[start]["p"]), b.slot) for b in ahead]
+        for skill in PLANS:
+            cases.append({"skill": skill, "start": start, "plan": plan, "human": FOLLOW, "blocks": len(plan),
+                          "kinds": sorted({name for b in ahead for name in family(b.kind)}),
+                          "break_ticks": int(np.median([_dug(kept, b) for b in ahead]))})  # fmt: skip
         last = start
     return cases
 
@@ -133,7 +148,22 @@ def _warp_cases(warps: list, goals: list) -> list[dict]:
         while start < warp.click and goals[start] != goal:
             start += 1
         if _unseen(start) and goal is not None and goal.command == WARP:
-            cases.append({"skill": "warp", "start": start, "point": goal.point, "human": warp.land - start})
+            cases.append({"skill": "warp", "start": start, "point": goal.point, "human": warp.land - start,
+                          "slot": warp.slot})  # fmt: skip
+    return cases
+
+
+def _use_cases(kept: list[dict], uses: list) -> list[dict]:
+    """Right-clicks at nothing in particular: an ability, a menu item. The command is the slot; the click is
+    the answer, whatever the item is."""
+    cases, last = [], -100
+    for use in uses:
+        start = max(use.tick - USE_LEAD, 0)
+        if use.block is None and use.entity is None and use.slot >= 0 and _unseen(start) and start - last >= 40:
+            if "p" in kept[start] and "auto" not in kept[start]:
+                cases.append({"skill": "use", "start": start, "slot": use.slot, "item": use.item,
+                              "human": use.tick - start, "held": kept[start].get("slot", -1) == use.slot})  # fmt: skip
+                last = start
     return cases
 
 
@@ -163,7 +193,7 @@ def find_cases(session: Path) -> list[dict]:
     breaks, warps = find_breaks(kept), find_warps(kept)
     goals = find_goals(kept, breaks, warps)
     cases = [*_hit_cases(kept, breaks, goals), *_follow_cases(kept, breaks), *_warp_cases(warps, goals),
-             *_go_cases(kept, goals)]  # fmt: skip
+             *_go_cases(kept, goals), *_use_cases(kept, find_uses(kept, warps))]  # fmt: skip
     return sorted(cases, key=lambda case: case["start"])
 
 
@@ -186,6 +216,13 @@ def _warp_tick(case: dict, out: dict, sim: Sim, now: int) -> bool:
         away = float(np.linalg.norm(sim.player.pos - case["point"]))
         out |= {"done": away <= LANDED, "ticks": now, "clicked": True, "away": round(away, 1)}
     return bool(sim.warped)
+
+
+def _use_tick(case: dict, out: dict, line: dict, now: int) -> bool:
+    if "use" not in line["km"]:
+        return False
+    out |= {"done": line["slot"] == case["slot"], "ticks": now, "clicked": True}
+    return True
 
 
 def _go_tick(case: dict, out: dict, sim: Sim, now: int) -> bool:
@@ -215,6 +252,8 @@ def _tick(case: dict, out: dict, line: dict, action: dict, live: Live, sim: Sim,
         return _warp_tick(case, out, sim, now)
     if case["skill"] == "go":
         return _go_tick(case, out, sim, now)
+    if case["skill"] == "use":
+        return _use_tick(case, out, line, now)
     return _follow_tick(out, line, action, live)
 
 
@@ -226,8 +265,10 @@ def _begin(case: dict, tick: dict) -> dict:
         view = geo.direction(np.array(tick["r"][0]), np.array(tick["r"][1]))
         angle = float(np.degrees(np.arccos(np.clip(to @ view / np.linalg.norm(to), -1.0, 1.0))))
         out |= {"first": None, "on": 0, "human_first": case["human_first"], "pane": "pane" in case["kind"],
-                "angle": round(angle, 1)}  # fmt: skip
-    if case["skill"] == "follow":
+                "angle": round(angle, 1), "kind": case["kind"]}  # fmt: skip
+    if case["skill"] == "use":
+        out |= {"held": case["held"], "item": case["item"]}
+    if case["skill"] in PLANS:
         out |= {"walking": 0, "still": 0, "hittable": 0, "on": 0, "player_mined": case["blocks"]}
     return out
 
@@ -235,6 +276,8 @@ def _begin(case: dict, tick: dict) -> dict:
 def run(snap: dict, case: dict, policy: Policy, vocab: dict) -> dict | None:
     """The policy sits the case; None if it cannot be sat (no teleport item in hand's reach)."""
     extractor, skill = snap["extractor"], case["skill"]
+    if skill == "use" and vocab.get("commands", BREAK) < USE:
+        return None  # a policy that was never told to click an item
     kinds = family(case["kind"]) if skill == "hit" else tuple(case.get("kinds", ()))
     live = Live(policy, vocab, kinds, extractor.entity_range, Decode(), 0)
     live.extractor, live.sequencer = extractor, Fixed(case)
@@ -249,7 +292,7 @@ def run(snap: dict, case: dict, policy: Policy, vocab: dict) -> dict | None:
     sim = Sim(extractor.world, player, kinds, 0.36, case.get("break_ticks", 15),
               hotbar.index(item) if item in hotbar else -1)  # fmt: skip
     action = {"keys": [], "yaw": 0.0, "pitch": 0.0}
-    limit = FOLLOW if skill == "follow" else max(3 * case["human"], 60)
+    limit = FOLLOW if skill in PLANS else max(3 * case["human"], 60)
     out = _begin(case, tick) | {"ticks": limit}
     for now in range(limit):
         line = sim.tick(action)
@@ -258,7 +301,7 @@ def run(snap: dict, case: dict, policy: Policy, vocab: dict) -> dict | None:
         if over:
             break
         action = live.step(line)
-    if skill == "follow":
+    if skill in PLANS:
         out |= {"mined": sim.broken, "done": True, "reached": live.sequencer.at}
     return out
 
@@ -292,10 +335,15 @@ def _session(job: tuple[str, int]) -> list[dict]:
     return results
 
 
+def _load(checkpoint: str) -> None:
+    torch.set_num_threads(1)
+    _shared["policy"] = load_policy(Path(checkpoint))
+
+
 def sit(checkpoint: Path, recordings: Path, every: int = 1, workers: int = 6) -> list[dict]:
-    _shared["policy"] = load_policy(checkpoint)
     jobs = [(str(session), every) for session in find_sessions(recordings)]
-    with multiprocessing.get_context("fork").Pool(workers) as pool:
+    # each worker loads the checkpoint itself: Windows has no fork to hand it down
+    with multiprocessing.Pool(workers, initializer=_load, initargs=(str(checkpoint),)) as pool:
         return [result for results in pool.map(_session, jobs, chunksize=1) for result in results]
 
 
@@ -332,7 +380,7 @@ def marks(results: list[dict]) -> dict[str, dict]:
         sat = [r for r in results if r["skill"] == skill]
         if not sat:
             continue
-        if skill == "follow":
+        if skill in PLANS:
             out[skill] = _follow_marks(sat)
             continue
         line = {"cases": len(sat), "done": _share(sat), "ticks": _middle([r["ticks"] for r in sat if r["done"]]),
@@ -341,6 +389,9 @@ def marks(results: list[dict]) -> dict[str, dict]:
             line |= _hit_marks(sat)
         if skill == "warp":
             line |= {"clicked": _share(sat, "clicked"), "away": _middle([r["away"] for r in sat if "away" in r])}
+        if skill == "use":  # done: clicked with the slot that was asked for; clicked: with any
+            other = [r for r in sat if not r.get("held")]
+            line |= {"clicked": _share(sat, "clicked"), "done_from_another_slot": [len(other), _share(other)]}
         if skill == "go":
             line["wall"] = round(float(np.mean([r["wall"] for r in sat])), 1)
         out[skill] = line
