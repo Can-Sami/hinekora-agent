@@ -31,7 +31,6 @@ from .labels import (
     USE,
     USE_LEAD,
     WARP,
-    WARP_ITEM,
     WARP_LEAD,
     Goal,
     find_breaks,
@@ -40,12 +39,12 @@ from .labels import (
     find_warps,
     slim,
 )
-from .live import WARM_UP, Decode, Live, load_policy
+from .live import WARM_UP, Decode, Live, load_policy, teleporter
 from .model import Policy
 from .plan import carrot
 from .rl import _crop, _plain
 from .session import find_sessions, load_meta, read_ticks
-from .sim import LEAD, Player, Sim, _dug, family
+from .sim import LEAD, WARP_RANGE, Player, Sim, _dug, family
 
 # HKA_SKILLS, a comma-separated list, sits only those: one skill is minutes, all of them a quarter of an hour
 SKILLS = tuple(os.environ.get("HKA_SKILLS", "hit,go,warp,use,follow,reach").split(","))
@@ -285,12 +284,12 @@ def run(snap: dict, case: dict, policy: Policy, vocab: dict) -> dict | None:
         live.step(line)
     live.ticks = max(live.ticks, WARM_UP)
     tick = snap["lead"][-1]
-    hotbar, item = extractor.state.hotbar, extractor.items.get(WARP_ITEM, -1)
-    if skill == "warp" and (item not in hotbar or vocab.get("commands", BREAK) < WARP):
+    warp_slot, reach = teleporter(extractor)
+    if skill == "warp" and (warp_slot < 0 or vocab.get("commands", BREAK) < WARP):
         return None
     player = Player(np.array(tick["p"], dtype=np.float64), *tick["r"], slot=tick.get("slot", 0))
     sim = Sim(extractor.world, player, kinds, 0.36, case.get("break_ticks", 15),
-              hotbar.index(item) if item in hotbar else -1)  # fmt: skip
+              warp_slot, reach or WARP_RANGE)  # fmt: skip
     action = {"keys": [], "yaw": 0.0, "pitch": 0.0}
     limit = FOLLOW if skill in PLANS else max(3 * case["human"], 60)
     out = _begin(case, tick) | {"ticks": limit}

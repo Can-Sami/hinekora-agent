@@ -7,7 +7,7 @@ from hinekora_agent.dataset import Windows, _lookup, archetypes, build_vocab, lo
 from hinekora_agent.live import Decode, Live, Sequencer, load_policy
 from hinekora_agent.model import Config
 from hinekora_agent.session import read_ticks
-from hinekora_agent.train import Run, train
+from hinekora_agent.train import Run, losses, train
 from hinekora_agent.world import ARCHETYPES, World, archetype
 
 from .conftest import _chunk
@@ -194,6 +194,27 @@ def test_the_slot_a_command_names_is_taken_if_the_policy_does_not(session, tmp_p
 
     assert slots(Decode(take=3, switch=2.0))[-1] == 5  # this policy never switches by itself: taken for it
     assert set(slots(Decode(take=0, switch=2.0))) == {0}  # left alone, it stays where it is
+
+
+def test_sprint_is_held_for_the_policy_which_is_not_asked_for_it_nor_shown_it(session, tmp_path):
+    features.extract(session, tmp_path / "features" / session.name)
+    run = Run(tmp_path / "features", tmp_path / "run", steps=1, batch=2, length=32, stride=16, overfit=4, threads=1,
+              device="cpu")  # fmt: skip
+    train(run, Config(interface=2, stand=True, far=True, aim=True))
+    policy, vocab = load_policy(tmp_path / "run" / "policy.pt")
+    assert vocab["sprint"] == "held"
+    live = Live(policy, vocab, ("minecraft:infested_cobblestone",), 24.0, seed=0)
+    replies = [live.step(tick | {"spr": True}) for tick in read_ticks(session)]
+    assert all("sprint" in reply["keys"] for reply in replies[21:])  # down from the first tick it plays
+    assert float(live.seen["self"][0, 0, 7]) == 0.0  # sprinting, and not told so
+
+    arrays = load_session(tmp_path / "features" / session.name, vocab)
+    item = {key: value[None] for key, value in Windows([arrays], windows([arrays], 32, 16), 32, 8)[0].items()}
+    logits, _ = policy(item)
+    other = item | {"keys": item["keys"].clone()}
+    other["keys"][..., 6] = 1.0 - other["keys"][..., 6]  # the player's sprint key the other way on every tick
+    assert losses(logits, item, skip=(6,))["keys"] == losses(logits, other, skip=(6,))["keys"]  # nothing to learn
+    assert losses(logits, item)["keys"] != losses(logits, other)["keys"]
 
 
 def _old(session, tmp_path):

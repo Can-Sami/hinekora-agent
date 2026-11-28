@@ -9,7 +9,7 @@ planned path, a place further down it to teleport to, then the block once it is 
 """
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -22,6 +22,11 @@ GO, BREAK, WARP, ATTACK, USE = 1, 2, 3, 4, 5
 VERB = {GO: 1, BREAK: 2, ATTACK: 2, WARP: 3, USE: 3}  # 1 go, 2 hit, 3 use
 NOTHING, POINT, BLOCK, ENTITY = 0, 1, 2, 3  # what the command is aimed at
 WARP_ITEM = "ASPECT_OF_THE_VOID"
+# items known to teleport, and how far each carries (blocks from the eye, as the recordings have it). In the
+# labels any other item is one too in a session where it does so time and again, see `find_warps`; code that
+# plans has only this to go by
+WARP_REACH = {WARP_ITEM: 12.0, "ASPECT_OF_THE_END": 8.0}
+WARP_PROOF = 3  # jumps after its clicks, and a fifth of its clicks, before an item not named above counts
 ATTACK_LEAD = 20  # ticks before a hit that are already about it: turning to the mob, closing in
 ATTACK_GAP = 30  # ticks between two hits on one mob that are still the same fight
 USE_LEAD = 10  # ticks before a right-click that are already about it: taking the item out
@@ -112,11 +117,12 @@ def slim(ticks: Iterable[dict]) -> list[dict]:
 
 @dataclass(frozen=True)
 class Warp:
-    """The player clicked the Aspect of the Void on `click` and stood somewhere else from `land` on."""
+    """The player clicked an item that teleports on `click` and stood somewhere else from `land` on."""
 
     click: int
     land: int
     slot: int = -1  # the hotbar slot the item was in
+    item: str = field(default="", compare=False)  # what it was
 
 
 @dataclass(frozen=True)
@@ -169,6 +175,7 @@ def find_uses(ticks: list[dict], warps: list[Warp] = ()) -> list[Use]:
     """Right-clicks that are not a teleport: an ability, a menu item, an NPC, a chest. What the click was at
     is what the crosshair was on; a click at nothing is still a click with that item."""
     teleports = {warp.click for warp in warps}
+    teleporting = {*WARP_REACH, *(warp.item for warp in warps)}  # their clicks that moved nobody are no USE either
     uses: list[Use] = []
     held, was_down, screen = "", False, False
     for index, tick in enumerate(ticks):
@@ -179,7 +186,7 @@ def find_uses(ticks: list[dict], warps: list[Warp] = ()) -> list[Use]:
             elif event["k"] == "screen":
                 screen = event["v"] is not None
         down = tick["use"] and "p" in tick and not screen
-        if down and not was_down and "auto" not in tick and index not in teleports and held != WARP_ITEM:
+        if down and not was_down and "auto" not in tick and index not in teleports and held not in teleporting:
             look = tick.get("look") or {}
             block = tuple(look["b"]) if "b" in look else None
             uses.append(Use(index, tick.get("slot", -1), held, block, bare(look.get("id", "")) if block else "",
@@ -189,27 +196,38 @@ def find_uses(ticks: list[dict], warps: list[Warp] = ()) -> list[Use]:
 
 
 def find_warps(ticks: list[dict]) -> list[Warp]:
-    """Clicks with the teleport item in hand that were followed by a jump no walk could make.
+    """Right-clicks with an item that teleports which were followed by a jump no walk could make.
 
-    A click that moved nobody (no mana, a wall in the face) is not one: nothing shows what it was for."""
-    warps: list[Warp] = []
-    holding, was_down, last = False, False, -1
+    A click that moved nobody (no mana, a wall in the face) is not one: nothing shows what it was for. Which
+    items teleport is read off the session, not a list of names: one that is followed by such a jump
+    `WARP_PROOF` times, on a fifth of its clicks or more, is one. The ones named in `WARP_REACH` are without
+    that; a drill clicked once as the server set the player back is not."""
+    found: list[Warp] = []
+    clicks: dict[str, int] = {}
+    held, was_down, last = "", False, -1
     for index, tick in enumerate(ticks):
         for event in tick["ev"]:
             if event["k"] == "held":
-                holding = (event["v"] or {}).get("sb") == WARP_ITEM
+                item = event["v"] or {}
+                held = item.get("sb") or item.get("id") or ""
         down = tick["use"] and "p" in tick
-        if down and not was_down and holding and "auto" not in tick and index > last:
-            for after in range(index, min(index + WARP_LAG, len(ticks) - 1)):
+        if down and not was_down and held and "auto" not in tick:
+            clicks[held] = clicks.get(held, 0) + 1
+            for after in range(index, min(index + WARP_LAG, len(ticks) - 1)) if index > last else ():
                 here, there = ticks[after], ticks[after + 1]
                 if "p" not in here or "p" not in there or any(e["k"] in ("world", "gap") for e in there["ev"]):
                     break
                 if np.linalg.norm(np.subtract(there["p"], here["p"])) > WARP_JUMP:
-                    warps.append(Warp(index, after + 1, tick.get("slot", -1)))
+                    found.append(Warp(index, after + 1, tick.get("slot", -1), held))
                     last = after
                     break
         was_down = down
-    return warps
+    jumps: dict[str, int] = {}
+    for warp in found:
+        jumps[warp.item] = jumps.get(warp.item, 0) + 1
+    teleporting = {item for item, count in jumps.items()
+                   if item in WARP_REACH or (count >= WARP_PROOF and count >= 0.2 * clicks[item])}  # fmt: skip
+    return [warp for warp in found if warp.item in teleporting]
 
 
 def find_goals(ticks: list[dict], breaks: list[Break], warps: list[Warp] = (), fights: list[Fight] = (),

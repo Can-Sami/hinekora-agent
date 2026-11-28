@@ -19,8 +19,8 @@ import numpy as np
 from . import geometry as geo
 from .dataset import MINUTE, VAL_EVERY
 from .features import Extractor
-from .labels import WARP_ITEM, find_breaks, slim
-from .live import ALIASES, WARM_UP, Decode, Live
+from .labels import find_breaks, slim
+from .live import ALIASES, WARM_UP, Decode, Live, teleporter
 from .model import Policy
 from .session import load_meta, read_ticks
 from .world import World
@@ -52,9 +52,10 @@ class Player:
 
 class Sim:
     def __init__(self, world: World, player: Player, breakable: tuple[str, ...], speed: float = 0.1,
-                 break_ticks: int = 15, warp_slot: int = -1) -> None:  # fmt: skip
+                 break_ticks: int = 15, warp_slot: int = -1, warp_range: float = WARP_RANGE) -> None:  # fmt: skip
         self.world, self.player, self.breakable = world, player, set(breakable)
         self.warp_slot = warp_slot  # the hotbar slot of the teleport item, -1 without one
+        self.warp_range = warp_range  # blocks it carries: 12 for the Aspect of the Void, 8 for that of the End
         self.warp_at = -1
         self.use_down = False
         self.warped = 0
@@ -128,7 +129,7 @@ class Sim:
         eye = player.pos + (0.0, geo.EYE, 0.0)
         heading = geo.direction(np.array(player.yaw), np.array(player.pitch))
         landing = None
-        for distance in np.arange(0.25, WARP_RANGE + 0.01, 0.25):
+        for distance in np.arange(0.25, self.warp_range + 0.01, 0.25):
             cell = [int(v) for v in np.floor(eye + heading * distance)]
             if not air[self.world.block(*cell)]:
                 break
@@ -294,10 +295,8 @@ def _play(live: Live, tick: dict, start: Start, ticks: int, speed: float, break_
     live.ticks = max(live.ticks, WARM_UP)
     world = live.extractor.world  # shared: the sim changes it and tells the policy through "blk" events too
     player = Player(np.array(tick["p"], dtype=np.float64), *tick["r"], slot=tick.get("slot", 0))
-    hotbar = live.extractor.state.hotbar
-    item = live.extractor.items.get(WARP_ITEM, -1)
-    warp_slot = hotbar.index(item) if item in hotbar else -1
-    sim = Sim(world, player, start.kinds, speed, break_ticks or start.break_ticks, warp_slot)
+    warp_slot, reach = teleporter(live.extractor)
+    sim = Sim(world, player, start.kinds, speed, break_ticks or start.break_ticks, warp_slot, reach or WARP_RANGE)
     action = {"keys": [], "yaw": 0.0, "pitch": 0.0}
     trace = {"pos": [], "yaw": [], "pitch": [], "command": [], "keys": [], "on_goal": [], "wall": []}
     route = [np.array(point) for point in start.route] + ([np.array(start.destination)] if start.destination else [])

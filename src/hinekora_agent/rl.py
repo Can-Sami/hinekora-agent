@@ -24,11 +24,11 @@ import torch
 from .actions import KEYS, PITCH_MAX, YAW_MAX, to_bin
 from .dataset import Windows, archetypes, cache_for, load_session, windows
 from .features import OBSERVATION, Extractor
-from .labels import BREAK, WARP_ITEM
-from .live import ALONE, WARM_UP, Decode, Live, load_policy
+from .labels import BREAK
+from .live import ALONE, WARM_UP, Decode, Live, load_policy, teleporter
 from .model import Config, Policy
 from .session import find_sessions, load_meta, read_ticks
-from .sim import LEAD, Player, Sim, find_starts
+from .sim import LEAD, WARP_RANGE, Player, Sim, find_starts
 from .train import WEIGHTS, losses, suit
 
 CHUNKS = 4  # chunks each way of the player kept in a snapshot: further than a try gets, plus what it sees
@@ -146,9 +146,9 @@ def play(snap: dict, policy: Policy, vocab: dict, decode: Decode, seed: int, tic
     live.ticks = max(live.ticks, WARM_UP)
     tick = snap["lead"][-1]
     player = Player(np.array(tick["p"], dtype=np.float64), *tick["r"], slot=tick.get("slot", 0))
-    hotbar, item = extractor.state.hotbar, extractor.items.get(WARP_ITEM, -1)
+    warp_slot, reach = teleporter(extractor)
     sim = Sim(extractor.world, player, tuple(snap["kinds"]), 0.36, snap["break_ticks"],
-              hotbar.index(item) if item in hotbar else -1)  # fmt: skip
+              warp_slot, reach or WARP_RANGE)  # fmt: skip
     action = {"keys": [], "yaw": 0.0, "pitch": 0.0}
     seen: dict[str, list] = {key: [] for key in OBSERVATION}
     did: dict[str, list] = {"keys": [], "slot": [], "yaw": [], "pitch": []}
@@ -249,6 +249,8 @@ def improve(args) -> None:
     device = torch.device(args.device)
     saved = torch.load(args.start, map_location="cpu", weights_only=True)
     vocab, config = saved["vocab"], Config(**saved["config"])
+    sprint = vocab.get("sprint", "learnt") == "learnt"  # as the start was trained
+    skip = () if sprint else (KEYS.index("sprint"),)
     # before the GPU is touched: the workers play on CPU. Windows has no fork; a worker loads the checkpoint itself
     start = "fork" if "fork" in multiprocessing.get_all_start_methods() else "spawn"
     pool = multiprocessing.get_context(start).Pool(args.workers)
@@ -256,9 +258,10 @@ def improve(args) -> None:
     policy.load_state_dict(saved["model"])
     policy.to(device)
     cache = cache_for(args.cache, vocab) if args.cache else None
-    human = [load_session(folder.parent, vocab, cache) for folder in sorted(args.features.glob("*/features.npz"))]
+    human = [load_session(folder.parent, vocab, cache)
+             for folder in sorted(found for root in args.features for found in root.glob("*/features.npz"))]
     for arrays in human:
-        suit(arrays, False, config.interface >= 2, args.settle or vocab.get("settle", 0))
+        suit(arrays, False, config.interface >= 2, args.settle or vocab.get("settle", 0), sprint)
         arrays["weight"] = np.ones(len(arrays["valid"]), dtype=np.float32)
     learn = [w for w in windows(human, 128, 64) if not w.validation]
     train_snaps = sorted(args.snapshots.glob("train/*.npz"))
@@ -309,7 +312,7 @@ def improve(args) -> None:
             while step < args.steps:
                 for raw in loader:
                     item = {k: v.to(device) for k, v in raw.items()}
-                    parts = losses(policy(item)[0], item, 4.0)
+                    parts = losses(policy(item)[0], item, 4.0, skip)
                     loss = sum(WEIGHTS[k] * v for k, v in parts.items())
                     optimiser.zero_grad(set_to_none=True)
                     loss.backward()
@@ -337,7 +340,8 @@ def main() -> None:
     better = commands.add_parser("improve", help="rounds of play and training from a checkpoint")
     better.add_argument("--start", type=Path, required=True)
     better.add_argument("--snapshots", type=Path, required=True)
-    better.add_argument("--features", type=Path, required=True)
+    better.add_argument("--features", type=Path, required=True, action="append",
+                        help="a folder of extracted sessions; repeatable")
     better.add_argument("--out", type=Path, required=True)
     better.add_argument("--rounds", type=int, default=5)
     better.add_argument("--steps", type=int, default=600)

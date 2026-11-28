@@ -19,9 +19,9 @@ import torch
 
 from . import geometry as geo
 from .actions import KEYS, PITCH_MAX, YAW_MAX, bin_centres
-from .dataset import BLOCK_KEYS, HELD, MOTION, _lookup, mark_goal
+from .dataset import BLOCK_KEYS, HELD, MOTION, SPRINTING, _lookup, mark_goal
 from .features import AIM_REACH, DERIVED, INPUTS, NEIGHBOURS, SHAPES, Extractor, _in_sight, entity_kind, middle
-from .labels import ATTACK, BREAK, CARROT, FAR, GO, REACH, USE, WARP, WARP_ITEM, WARP_JUMP, Goal
+from .labels import ATTACK, BREAK, CARROT, FAR, GO, REACH, USE, WARP, WARP_ITEM, WARP_JUMP, WARP_REACH, Goal
 from .model import Config, Policy
 from .plan import Ground, carrot
 from .world import AIR, World
@@ -38,7 +38,7 @@ UNSEEN = int(os.environ.get("HKA_UNSEEN", "25"))
 REPLAN = 40  # ticks between plans for the same block: other players change the world too
 RETRY = 10  # ticks between looks around while there is nothing to mine
 WARP_MIN = 14  # steps of the way left before a teleport is worth taking the item out for
-WARP_NEAR, WARP_FAR = 6.0, 12.0  # blocks from the eye a teleport is aimed at; the item carries twelve
+WARP_NEAR = 6.0  # blocks from the eye a teleport is aimed at, at the least; at the most what the item carries
 WARP_PATIENCE = 40  # ticks to get one done
 WARP_REST = 100  # ticks without one after one that did not happen
 NEAR = 6  # blocks each way that matter for whether a block in reach is in view
@@ -63,6 +63,15 @@ FACES = tuple(0.4 * np.array(side, dtype=np.float64) for side in NEIGHBOURS)  # 
 # HKA_STRESS, a comma-separated list: play as if these had names the policy has never seen. "blocks": every
 # block; "scenery": every block but the kinds to mine; "items": every item; "ents": every kind of entity
 STRESS = "HKA_STRESS"
+
+
+def teleporter(extractor: Extractor) -> tuple[int, float]:
+    """The hotbar slot of an item that teleports and how far it carries; (-1, 0.0) with none there."""
+    names = {index: name for name, index in extractor.items.items()}
+    for slot, item in enumerate(extractor.state.hotbar):
+        if reach := WARP_REACH.get(names.get(item, "")):
+            return slot, reach
+    return -1, 0.0
 
 
 def block_names(kinds: list[str]) -> tuple[str, ...]:
@@ -118,6 +127,9 @@ class Decode:
     # The recordings have each item in one slot for ten hours; with the hotbar in another order the policy
     # takes the slot it is asked for four times in ten
     take: int = _setting("TAKE", 4)
+    # the sprint key is down all the time, whatever the policy gives it: what toggle sprint does for the player
+    # who recorded, 92% of whose walking is sprinting. Not a help: a key the policy is not asked for. 0: its own
+    sprint: int = _setting("SPRINT", 1)
 
 
 ALONE = {"gate": 0.0, "assist": 0.0, "nudge": 0, "take": 0}  # Decode(**ALONE): no help
@@ -135,6 +147,7 @@ class Sequencer:
         self.mob: int | None = None  # the one being fought or headed for
         self.gone = 0  # mobs that were being fought and are no longer there: killed, mostly
         self.warp_slot = -1  # the slot of the teleport item
+        self.warp_reach = WARP_REACH[WARP_ITEM]  # and how far it carries
         self.spot: tuple[float, ...] | None = None  # where to stand for the block: the end of the way planned to it
         self.block: tuple[int, int, int] | None = None
         self.kind = ""
@@ -273,7 +286,7 @@ class Sequencer:
         """The furthest place along the way that a teleport from here would reach in a straight, open line."""
         cube, air = world.cube(*centre, SIGHT), world.open()
         for point in self.way[:self.progress:-1]:
-            if WARP_NEAR <= np.linalg.norm(point - eye) <= WARP_FAR:
+            if WARP_NEAR <= np.linalg.norm(point - eye) <= self.warp_reach:
                 feet = tuple(int(v) for v in np.floor(point))
                 head = (feet[0], feet[1] + 1, feet[2])
                 if all(_in_sight(cube, air, eye, centre, cell, SIGHT) for cell in (feet, head)):
@@ -393,6 +406,7 @@ class Live:
                  decode: Decode = Decode(), seed: int | None = None, mobs: tuple[str, ...] = ()) -> None:  # fmt: skip  # noqa: B008
         self.policy, self.vocab, self.decode = policy, vocab, decode
         self.blind = bool(vocab.get("blind"))  # trained without its own motion: it must not see it here either
+        self.sprint_unseen = vocab.get("sprint") == "held"  # nor whether it is sprinting, if that was not its to say
         self.extractor = Extractor(entity_range)
         # a policy that was never told to hit a mob is not sent after one
         self.sequencer = Sequencer(kinds, mobs=mobs if vocab.get("commands", BREAK) >= ATTACK else ())
@@ -425,9 +439,10 @@ class Live:
             return IDLE
         hotbar = extractor.state.hotbar
         if self.vocab.get("commands", BREAK) >= WARP:  # an older policy has never been told to teleport
-            item = extractor.items.get(WARP_ITEM, -1)
-            self.sequencer.can_warp = item in hotbar
-            self.sequencer.warp_slot = hotbar.index(item) if item in hotbar else -1
+            slot, reach = teleporter(extractor)
+            self.sequencer.can_warp, self.sequencer.warp_slot = slot >= 0, slot
+            if reach:
+                self.sequencer.warp_reach = reach
         for hand, called in (("tool", TOOLS), ("weapon", WEAPONS)):
             if getattr(self.sequencer, hand, 0) is None:  # nobody said which slot: the first such item there is
                 names = {index: name for name, index in extractor.items.items()}
@@ -447,6 +462,9 @@ class Live:
                     for name, limit in (("yaw", YAW_MAX), ("pitch", PITCH_MAX))}  # fmt: skip
             self.plans = [plan, *self.plans][: self.decode.ensemble]
         keys = self._keys(first["keys"])
+        if self.decode.sprint and "sprint" not in keys:
+            keys.append("sprint")
+            self.down[KEYS.index("sprint")] = True
         if self.decode.gate and goal.command == WARP and "use" in keys:
             aside = abs(math.degrees(math.atan2(float(row["goal"][6]), float(row["goal"][7]))))
             if aside > self.decode.gate:  # not aimed yet: the click waits, the turn goes on
@@ -623,9 +641,9 @@ class Live:
                 value = self._items[value]
             elif key == "ent_kind":
                 value = self._kinds[value]
-            elif key == "self" and self.blind:
+            elif key == "self" and (self.blind or self.sprint_unseen):
                 value = value.copy()
-                value[MOTION] = 0.0
+                value[MOTION if self.blind else SPRINTING] = 0.0
             elif value.dtype in (np.uint8, np.uint16):
                 value = value.astype(np.int64)
             if self.dealt is not None:  # the hotbar as if every item were three slots on

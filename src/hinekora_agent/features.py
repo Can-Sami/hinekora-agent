@@ -35,8 +35,9 @@ from .world import World, body
 
 # 8: how far off the aim is from the part of the block that can be hit; 9: breaks the server was late with;
 # 10: ATTACK and USE, the slot a command is done with, where to stand for it, what kind each entity is and
-# which one is the goal; 11: the aim is at a part of the block with more of it showing around, checked finely
-VERSION = 11
+# which one is the goal; 11: the aim is at a part of the block with more of it showing around, checked finely;
+# 12: a teleport is a WARP whatever the item (the Aspect of the End, not only of the Void)
+VERSION = 12
 RADIUS = 16  # the cube everything below is read from
 GRID_Y = (-4, 7)  # rows from the feet block: 4 below to 6 above
 GRID_HALF = 7

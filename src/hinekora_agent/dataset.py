@@ -24,6 +24,7 @@ MINUTE = 1200  # ticks; whole minutes go to training or to validation, never spl
 VAL_EVERY = 7
 # in "self": velocity and the sprinting and sneaking flags, which give away what was pressed a tick ago
 MOTION = [0, 1, 2, 7, 8]
+SPRINTING = 7  # in "self": the sprinting flag alone
 
 
 def build_vocab(feature_dirs: list[Path], plain: bool = False) -> dict[str, list[str]]:
