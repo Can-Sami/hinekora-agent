@@ -9,8 +9,8 @@ import numpy as np
 import torch
 from torch.nn import functional as fn
 
-from .actions import PITCH_MAX, YAW_MAX, bin_centres, from_bin
-from .dataset import MOTION, Windows, archetypes, build_vocab, cache_for, load_session, windows
+from .actions import KEYS, PITCH_MAX, YAW_MAX, bin_centres, from_bin
+from .dataset import MOTION, SPRINTING, Windows, archetypes, build_vocab, cache_for, load_session, windows
 from .features import INPUTS
 from .labels import ATTACK, BREAK, GO, USE, WARP
 from .model import Config, Policy
@@ -20,7 +20,7 @@ WEIGHTS = {"keys": 1.0, "slot": 0.5, "yaw": 1.0, "pitch": 1.0}
 
 @dataclass(frozen=True)
 class Run:
-    features: Path
+    features: Path | tuple[Path, ...]  # one folder of extracted sessions, or several to learn from together
     out: Path
     steps: int = 2000
     batch: int = 16
@@ -45,6 +45,11 @@ class Run:
     without: tuple[str, ...] = ()
     share: float = 1.0  # learn from this share of the training windows, the earliest: what less recording would give
     settle: int = 0  # ticks ahead a walk has to begin within, or the tick's goal is to stay: see `settle`
+    # learn when the sprint key is down. Off: the game's toggle sprint holds it for the player who recorded
+    # (down on 95% of their ticks) and `live.py` holds it for the policy, which is neither asked for the key nor
+    # shown whether it is sprinting. Asked for it, it pressed it every tick against a toggle and turned it off
+    # every other one
+    sprint: bool = False
     cache: Path | None = None  # the sessions' large arrays are kept as files under here and read as needed
     eval_every: int = 0  # steps between held-out checks; the best one is the checkpoint kept
     overfit: int = 0  # train and test on this many windows: proves the wiring, nothing else
@@ -62,7 +67,7 @@ def pick_device(name: str) -> torch.device:
 
 
 def losses(logits: dict[str, torch.Tensor], batch: dict[str, torch.Tensor],
-           change_weight: float = 1.0) -> dict[str, torch.Tensor]:  # fmt: skip
+           change_weight: float = 1.0, skip: tuple[int, ...] = ()) -> dict[str, torch.Tensor]:  # fmt: skip
     mask, cam = batch["mask"], batch["cam_mask"]
     # a tick may count for more or less than another: play that turned out well, when learning from the policy's own
     worth = torch.ones_like(mask, dtype=torch.float)
@@ -72,6 +77,7 @@ def losses(logits: dict[str, torch.Tensor], batch: dict[str, torch.Tensor],
     # a held key is right most ticks just by staying held; the ticks that take skill are the changes
     before = torch.cat([batch["prev_keys"][:, :, None], batch["keys"][:, :, :-1]], 2)
     weight = (1.0 + (change_weight - 1.0) * (batch["keys"] != before))[mask] * worth[mask][:, None]
+    weight[:, list(skip)] = 0.0  # keys that are not the policy's to press: nothing is learnt about them
     # the same for the hotbar: a switch is one tick in hundreds, and the tick that takes the teleport item out
     slot = fn.cross_entropy(logits["slot"][mask], batch["slot"][mask], reduction="none")
     held = torch.cat([batch["prev_slot"][:, :, None], batch["slot"][:, :, :-1]], 2)
@@ -90,7 +96,8 @@ TURN = 2.0  # degrees a tick; above this the player is turning, not holding aim
 
 
 @torch.no_grad()
-def evaluate(policy: Policy, data: Windows, device: torch.device, batch: int = 16) -> dict[str, float]:
+def evaluate(policy: Policy, data: Windows, device: torch.device, batch: int = 16,
+             skip: tuple[int, ...] = ()) -> dict[str, float]:  # fmt: skip
     """How the first predicted action compares with the player's.
 
     Keys stay down for seconds, so "same as a moment ago" is right on most ticks and says little.
@@ -103,7 +110,7 @@ def evaluate(policy: Policy, data: Windows, device: torch.device, batch: int = 1
     for raw in torch.utils.data.DataLoader(data, batch_size=batch):
         item = {k: v.to(device) for k, v in raw.items()}
         logits, _ = policy(item)
-        loss += sum(WEIGHTS[k] * v.item() for k, v in losses(logits, item).items())
+        loss += sum(WEIGHTS[k] * v.item() for k, v in losses(logits, item, skip=skip).items())
         batches += 1
         mask, cam = item["mask"][:, :, 0].cpu().numpy(), item["cam_mask"][:, :, 0].cpu().numpy()
         first = {k: v[:, :, 0].float().cpu() for k, v in logits.items()}
@@ -122,6 +129,8 @@ def evaluate(policy: Policy, data: Windows, device: torch.device, batch: int = 1
             cols.setdefault(key, []).append(value)
     policy.train()
     c = {key: np.concatenate(value) for key, value in cols.items()}
+    learnt = [index for index in range(len(KEYS)) if index not in skip]
+    c |= {key: c[key][:, learnt] for key in ("keys", "keys_true", "keys_before")}
     hit = (c["keys"] & c["keys_true"]).sum(0)
     f1 = 2 * hit / np.maximum(c["keys"].sum(0) + c["keys_true"].sum(0), 1)
     pressed = c["keys_true"].any(0)
@@ -180,10 +189,12 @@ def settle(arrays: dict[str, np.ndarray], within: int) -> int:
     return int(waiting.sum())
 
 
-def suit(arrays: dict[str, np.ndarray], free: bool, general: bool, wait: int = 0) -> None:
+def suit(arrays: dict[str, np.ndarray], free: bool, general: bool, wait: int = 0, sprint: bool = True) -> None:
     """A loaded session as the kind of policy being trained is to see it."""
     if wait:
         settle(arrays, wait)
+    if not sprint:  # not its key to press, so not its to see either: one player toggles sprint, another holds it
+        arrays["self"][:, SPRINTING] = 0.0
     free_goal, free_type = arrays.pop("free_goal"), arrays.pop("free_type")
     if free:
         arrays["goal"], arrays["goal_type"] = free_goal, free_type
@@ -199,7 +210,8 @@ def train(run: Run, config: Config = Config()) -> dict[str, float]:  # noqa: B00
     torch.manual_seed(run.seed)
     torch.set_num_threads(run.threads)
     device = pick_device(run.device)
-    folders = sorted(p.parent for p in run.features.glob("*/features.npz"))
+    roots = run.features if isinstance(run.features, tuple) else (run.features,)
+    folders = sorted(p.parent for root in roots for p in root.glob("*/features.npz"))
     if not folders:
         raise SystemExit(f"no extracted sessions under {run.features}; run `hka extract` first")
     vocab = build_vocab(folders, plain=not run.shaped)
@@ -209,10 +221,12 @@ def train(run: Run, config: Config = Config()) -> dict[str, float]:  # noqa: B00
     vocab["free"] = run.free
     cache = cache_for(run.cache, vocab) if run.cache else None  # before anything else goes into the vocabulary
     vocab["settle"] = run.settle  # travels with the checkpoint: learning on from it has to label the same way
+    vocab["sprint"] = "learnt" if run.sprint else "held"  # and playing has to hide what training hid
+    skip = () if run.sprint else (KEYS.index("sprint"),)
     sessions = [load_session(folder, vocab, cache) for folder in folders]
     left_out = [index for index, name in enumerate(vocab["blocks"]) if name in run.without]
     for arrays in sessions:
-        suit(arrays, run.free, general, run.settle)
+        suit(arrays, run.free, general, run.settle, run.sprint)
         if left_out:
             arrays["valid"] &= ~((arrays["goal_type"] == BREAK) & np.isin(arrays["goal_kind"], left_out))
     if run.blind:
@@ -242,9 +256,9 @@ def train(run: Run, config: Config = Config()) -> dict[str, float]:  # noqa: B00
 
     run.out.mkdir(parents=True, exist_ok=True)
     def check(step: int, best: float) -> tuple[dict[str, float], float]:
-        result = evaluate(policy, val_set, device, run.batch)
+        result = evaluate(policy, val_set, device, run.batch, skip)
         if not run.overfit:  # how much of that is left when no block, item or entity has a name
-            hidden = evaluate(policy, nameless, device, run.batch)
+            hidden = evaluate(policy, nameless, device, run.batch, skip)
             shown = ("loss", "key_change_acc", "turn_direction_acc", "slot_change_acc", "break_key_change_acc")
             result |= {f"nameless_{key}": hidden[key] for key in shown}
         print(f"step {step:5d}  held out: " + "  ".join(f"{k} {v:.3f}" for k, v in result.items()), flush=True)
@@ -261,7 +275,7 @@ def train(run: Run, config: Config = Config()) -> dict[str, float]:  # noqa: B00
     while step < run.steps:
         for raw in loader:
             item = {k: v.to(device) for k, v in raw.items()}
-            parts = losses(policy(item)[0], item, run.change_weight)
+            parts = losses(policy(item)[0], item, run.change_weight, skip)
             loss = sum(WEIGHTS[k] * v for k, v in parts.items())
             optimiser.zero_grad(set_to_none=True)
             loss.backward()

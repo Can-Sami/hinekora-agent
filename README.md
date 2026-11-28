@@ -9,7 +9,7 @@ does each the way its owner does:
 
 - **GO** to a point a few blocks away: walk, turn, jump, get round what is in the way.
 - **BREAK** a block that is within reach: aim at it, hold the tool on it until it goes.
-- **WARP** to a place ten blocks off with the Aspect of the Void.
+- **WARP** to a place some blocks off with an item that teleports (the Aspect of the Void, of the End).
 - **ATTACK** a mob: close in, put the crosshair on it, click.
 - **USE** the item in a hotbar slot: at a block, at a mob, or at nothing (an ability, a menu item).
 
@@ -71,8 +71,10 @@ Labels come from hindsight, so nothing is labelled by hand.
 - **BREAK**: the ticks before a block breaks during which the player stayed
   within 5 blocks of it (at most 5 s). The goal is the block; the slot is the one it was
   mined with; the place to stand is where the player stood on its last hit.
-- **WARP**: the 20 ticks before a click of the Aspect of the Void that moved
-  the player, and the wait for the server. The goal is where they landed.
+- **WARP**: the 20 ticks before a right-click that moved the player over 3 blocks in one tick, and
+  the wait for the server. The goal is where they landed. Which items teleport is read off the
+  session, not off a name: one whose clicks did that three times, on a fifth of its clicks or
+  more, is one (the two Aspects are without being proven).
 - **ATTACK**: from 20 ticks before the first click on a mob to the last click on it, clicks no more
   than 30 ticks apart. A click begins with the crosshair on the mob: the button held down while the
   view sweeps over one is mining, not a hit. Players and name tags are not mobs. The goal is the
@@ -97,7 +99,8 @@ still: on a third of the recorded ticks with a goal over a block away, no key to
 When playing, `live.py` gives the same commands: GO with the furthest point of
 the planned way, up to 6 blocks on, that can be walked to in a straight line;
 WARP, with the item on the hotbar and 14 steps of way left, to the furthest
-point 6 to 12 blocks off with an open line to it; BREAK once the block is
+point with an open line to it from 6 blocks off to as far as the item carries (12 for the Aspect
+of the Void, 8 for that of the End, as the recordings of each show); BREAK once the block is
 within reach and some of it is in view; ATTACK once a wanted mob is within 6 blocks with
 nothing between. With nothing to mine in sight it heads for a
 destination if it has one, or for the nearest wanted mob.
@@ -112,6 +115,14 @@ Two rules the features follow:
   input of tick *i+1*; a tick's camera turn is already inside its rotation.
 - **Human ticks only.** Ticks where a macro was on, a screen was open, or the
   server moved the camera are not trained on.
+
+**Sprint is not learnt.** The game can hold it ("Sprint: Toggle"), and players who play that way
+never touch the key, so there is nothing of them in it to copy: the key has no part in the loss,
+whether the player is sprinting is not shown to the policy, and at play the key is always down
+(`HKA_SPRINT=0` leaves it up). `hka train --learn-sprint` trains it as before 28 Nov 2026.
+
+**Several players.** `hka train --features A --features B` learns from two folders of sessions
+together, each extracted from its own recordings (`hka extract --recordings ... --features ...`).
 
 ### Without names
 
@@ -144,7 +155,7 @@ ticks spent against a wall, and how the camera moved (`turn`, `jitter`,
 player mined was at least 15 blocks away, with the player's own route as the
 guide and nothing to mine on the way, does it get there, and how fast.
 
-It is not the game: nobody else is there, no mob moves, and no item but the Aspect of the Void
+It is not the game: nobody else is there, no mob moves, and no item but the two that teleport
 does anything. Blocks stand as high as their shape says (a layer of snow, a
 lower slab; stairs as their lower step) and are whole cubes otherwise, except to the
 crosshair: a pane is as thin as in the game, so aiming beside it hits what is behind it
@@ -157,8 +168,9 @@ Two things about it that the numbers below should be read with:
   one kind). The player, in the same 20 s, mined whatever they liked; where they went on to
   another ore, the policy has nothing left to mine for the rest of the try. A tenth of all
   ticks go that way, so the player's 20 blocks are not all there to be had.
-- The teleport carries 12 blocks, as the 1543 recorded ones do (11.7 in the middle). It was 10
-  until 25 Nov 2026, and every simulated teleport fell two blocks short.
+- The Aspect of the Void carries 12 blocks, as the 1543 recorded ones do (11.7 in the middle). It
+  was 10 until 25 Nov 2026, and every simulated teleport fell two blocks short. The Aspect of the
+  End carries 8 (7.9 in the middle of 658 recorded).
 
 ## Playing
 

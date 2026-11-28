@@ -99,7 +99,29 @@ def test_a_teleport_is_its_own_command_and_no_walk_aims_across_it():
     assert goals[20].point[2] == ticks[37]["p"][2]  # the walk before it ends where the teleport began
 
     drill = labels.slim([t | {"ev": [e for e in t["ev"] if e is not void]} for t in ticks])
-    assert labels.find_warps(drill) == []  # the same jump with another item in hand is not one
+    assert labels.find_warps(drill) == []  # the same jump with nothing in hand is not one
+
+
+def _hops(item: str, hops: int, clicks: int) -> list[dict]:
+    """A player who right-clicks `item` every 20 ticks; the first `hops` clicks carry them ten blocks on."""
+    ticks, z = [], 0.5
+    for click in range(clicks):
+        for t in range(20):
+            z += 10.0 if t == 13 and click < hops else 0.0
+            ticks.append({"p": [0.5, 65.0, z], "ev": [], "km": ["use"] if t == 10 else []})
+    ticks[0]["ev"] = [{"k": "held", "v": {"sb": item}}]
+    return labels.slim(ticks)
+
+
+def test_what_teleports_is_read_off_the_session_and_not_off_a_name():
+    assert len(labels.find_warps(_hops("ASPECT_OF_THE_END", 1, 1))) == 1  # one of the items known to
+    hook = _hops("SOME_HOOK", 4, 5)  # no name here: four clicks of five carried the player on
+    warps = labels.find_warps(hook)
+    assert [warp.click for warp in warps] == [10, 30, 50, 70] and warps[0].item == "SOME_HOOK"
+    assert labels.find_uses(hook, warps) == []  # and its click that moved nobody is no USE of something else
+    assert labels.find_warps(_hops("TITANIUM_DRILL_4", 1, 12)) == []  # once in twelve clicks: the server, not it
+    assert labels.find_warps(_hops("TITANIUM_DRILL_4", 2, 2)) == []  # twice is not yet time and again
+    assert len(labels.find_uses(_hops("TITANIUM_DRILL_4", 1, 12))) == 12
 
 
 def test_the_far_goal_looks_past_a_teleport_and_stops_where_mining_starts():

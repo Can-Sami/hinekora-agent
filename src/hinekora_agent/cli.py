@@ -18,7 +18,9 @@ def main() -> None:
     extract.add_argument("--workers", type=int, default=1, help="sessions extracted at once")
 
     train = commands.add_parser("train", help="feature arrays -> policy.pt and metrics.json")
-    train.add_argument("--features", type=Path, default=DATA / "features")
+    train.add_argument("--features", type=Path, action="append",
+                       help="a folder of extracted sessions (default ~/hinekora-data/features); repeatable, to "
+                            "learn from several together")  # fmt: skip
     train.add_argument("--out", type=Path, required=True)
     train.add_argument("--steps", type=int, default=2000)
     train.add_argument("--batch", type=int, default=16)
@@ -44,6 +46,8 @@ def main() -> None:
     train.add_argument("--without", action="append", default=[], metavar="BLOCK",
                        help="do not learn from BREAK ticks on this block id; repeatable")
     train.add_argument("--share", type=float, default=1.0, help="learn from this share of the windows, the earliest")
+    train.add_argument("--learn-sprint", action="store_true",
+                       help="learn the sprint key too; without it the key is held for the policy as it plays")
     train.add_argument("--cache", type=Path, metavar="DIR",
                        help="keep the sessions' large arrays as files here instead of in memory (3 GB for ten hours)")
     train.add_argument("--settle", type=int, default=0, metavar="TICKS",
@@ -173,11 +177,12 @@ def main() -> None:
         from .train import Run
         from .train import train as fit
 
-        run = Run(args.features, args.out, steps=args.steps, batch=args.batch, overfit=args.overfit,
+        features = tuple(args.features or [DATA / "features"])
+        run = Run(features, args.out, steps=args.steps, batch=args.batch, overfit=args.overfit,
                   eval_every=args.eval_every, lr=args.lr, change_weight=args.change_weight, blind=args.blind,
                   free=args.free, shaped=args.shaped_blocks, seed=args.seed, keep_all=args.keep_all, device=args.device,
                   threads=args.threads, hide=args.hide, without=tuple(args.without), share=args.share,
-                  settle=args.settle, cache=args.cache, deal=args.deal)  # fmt: skip
+                  settle=args.settle, cache=args.cache, deal=args.deal, sprint=args.learn_sprint)  # fmt: skip
         fit(run, Config(hidden=args.hidden, far=True, aim=not args.no_aim, interface=args.interface, stand=args.stand))
 
 
